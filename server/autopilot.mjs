@@ -3,6 +3,7 @@
  */
 
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import {
   getIntegrations,
   loadNiftyMetadata,
@@ -27,8 +28,84 @@ import {
 } from './riskController.mjs';
 import { ALL_STRATEGIES, classifyMarketRegime, detectSignalsForSymbol } from './strategyEngine.mjs';
 import { brokerOrderFetch, getZeroIpConfig } from './zeroIpProxy.mjs';
+import {
+  appendAuditEvent,
+  appendClosedTrade,
+  appendOrderAttempt,
+  getClosedTrades,
+  loadDaemonState,
+  saveDaemonState,
+  TRADER_DIR,
+} from './stateStore.mjs';
 
 const MIN_LIVE_CASH_INR = 5000.0;
+const HOLIDAYS_FILE = `${TRADER_DIR}/holidays.json`;
+
+export function reconcilePositions(localPositions, brokerPositions) {
+  const local = {};
+  for (const [symbol, position] of Object.entries(localPositions || {})) {
+    const quantity = Number(position.qty || 0);
+    if (quantity) local[symbol.toUpperCase()] = (position.side === 'LONG' ? 1 : -1) * quantity;
+  }
+
+  const broker = {};
+  for (const position of brokerPositions || []) {
+    if (String(position.product || 'MIS').toUpperCase() !== 'MIS') continue;
+    const symbol = String(position.tradingsymbol || '').toUpperCase();
+    const quantity = Number(position.quantity ?? position.qty ?? 0);
+    if (symbol && quantity) broker[symbol] = (broker[symbol] || 0) + quantity;
+  }
+
+  const differences = {};
+  for (const symbol of [...new Set([...Object.keys(local), ...Object.keys(broker)])].sort()) {
+    if ((local[symbol] || 0) !== (broker[symbol] || 0)) {
+      differences[symbol] = { local: local[symbol] || 0, broker: broker[symbol] || 0 };
+    }
+  }
+  return { ok: Object.keys(differences).length === 0, local_positions: local, broker_positions: broker, differences };
+}
+
+function holidayDates() {
+  try {
+    const data = JSON.parse(fs.readFileSync(HOLIDAYS_FILE, 'utf8'));
+    const dates = Array.isArray(data) ? data : data.holidays || data.dates || [];
+    return new Set(dates.map((item) => (typeof item === 'string' ? item : item.date)).filter(Boolean));
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw new Error(`Could not read NSE holiday calendar: ${error.message}`);
+  }
+}
+
+export function hasNseHolidayCalendar() {
+  return holidayDates() !== null;
+}
+
+export function isNseHoliday(date) {
+  return Boolean(holidayDates()?.has(date));
+}
+
+export function checkMarketSession(date, hhmm, { requireHolidayCalendar = false, holidays: holidayOverride } = {}) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}$/.test(hhmm)) {
+    return { ok: false, reason: 'Invalid NSE session date/time.' };
+  }
+  const parsedDate = new Date(`${date}T00:00:00Z`);
+  if (
+    Number.isNaN(parsedDate.getTime()) ||
+    parsedDate.toISOString().slice(0, 10) !== date
+  ) {
+    return { ok: false, reason: 'Invalid NSE session date.' };
+  }
+  const weekday = parsedDate.getUTCDay();
+  if (weekday === 0 || weekday === 6) return { ok: false, reason: 'NSE market is closed on weekends.' };
+  if (hhmm < '09:15' || hhmm > '15:30') return { ok: false, reason: 'Outside NSE market hours (09:15–15:30 IST).' };
+
+  const dates = holidayOverride === undefined ? holidayDates() : new Set(holidayOverride);
+  if (dates?.has(date)) return { ok: false, reason: `NSE market holiday on ${date}.` };
+  if (requireHolidayCalendar && !dates) {
+    return { ok: false, reason: 'NSE holiday calendar is missing; live entries are disabled.' };
+  }
+  return { ok: true, reason: null };
+}
 
 export const LIQUID_UNIVERSE = [
   'RELIANCE',
@@ -112,8 +189,28 @@ async function kitePlaceMisOrder({
   triggerPrice = null,
   tag = 'thanvish_auto',
 }) {
+  const clientOrderId = crypto.randomUUID();
+  const strategyId = String(getIntegrations(false).compliance?.strategy_id || '').trim();
+  const recordAttempt = (status, details = {}) =>
+    appendOrderAttempt({
+      clientOrderId,
+      timestamp: new Date().toISOString(),
+      status,
+      details: { symbol: symbol.toUpperCase(), transactionType, qty, orderType, tag, strategyId, ...details },
+    });
   const headers = getKiteHeaders();
-  if (!headers) return { ok: false, error: 'Kite API Key / Access Token missing.' };
+  if (!headers) {
+    recordAttempt('BLOCKED', { error: 'Kite API Key / Access Token missing.' });
+    return { ok: false, client_order_id: clientOrderId, error: 'Kite API Key / Access Token missing.' };
+  }
+  if (!strategyId || strategyId.length > 20) {
+    recordAttempt('BLOCKED', { error: 'Broker-approved Strategy ID must be configured and at most 20 characters.' });
+    return {
+      ok: false,
+      client_order_id: clientOrderId,
+      error: 'Broker-approved Strategy ID must be configured and at most 20 characters.',
+    };
+  }
 
   const form = new URLSearchParams({
     exchange: 'NSE',
@@ -123,7 +220,7 @@ async function kitePlaceMisOrder({
     product: 'MIS',
     order_type: orderType.toUpperCase(),
     validity: 'DAY',
-    tag: tag.slice(0, 20),
+    tag: strategyId,
   });
   if (price !== null && ['LIMIT', 'SL'].includes(orderType.toUpperCase())) {
     form.set('price', String(price));
@@ -132,26 +229,76 @@ async function kitePlaceMisOrder({
     form.set('trigger_price', String(triggerPrice));
   }
 
+  recordAttempt('PERSISTED');
   try {
     const resp = await brokerOrderFetch('https://api.kite.trade/orders/regular', {
       method: 'POST',
       headers,
       body: form,
       timeoutMs: 12000,
+      requireStaticIp: true,
     });
     const body = await resp.json();
     if (resp.status === 200 && body.status === 'success') {
+      recordAttempt('ACKNOWLEDGED', { broker_order_id: body.data?.order_id });
       return {
         ok: true,
         order_id: body.data?.order_id,
+        client_order_id: clientOrderId,
         via_static_ip: resp.via_static_ip,
         egress_ipv6: resp.egress_ipv6,
       };
     }
-    return { ok: false, error: body.message || `HTTP ${resp.status}` };
+    const error = body.message || `HTTP ${resp.status}`;
+    recordAttempt('REJECTED', { error, http_status: resp.status });
+    return { ok: false, client_order_id: clientOrderId, error };
   } catch (err) {
-    return { ok: false, error: err.message };
+    recordAttempt('OUTCOME_UNKNOWN', { error: err.message });
+    try {
+      const orders = await kiteFetchOpenOrders();
+      const found = orders.find((order) =>
+        order.tag === strategyId &&
+        String(order.tradingsymbol).toUpperCase() === symbol.toUpperCase() &&
+        String(order.transaction_type).toUpperCase() === transactionType.toUpperCase() &&
+        Number(order.quantity) === Number(qty) &&
+        String(order.order_type).toUpperCase() === orderType.toUpperCase() &&
+        Date.now() - Date.parse(order.order_timestamp || '') < 120000
+      );
+      if (found) {
+        recordAttempt('RECOVERED', { broker_order_id: found.order_id });
+        return {
+          ok: true,
+          order_id: found.order_id,
+          client_order_id: clientOrderId,
+          recovered: true,
+          via_static_ip: true,
+        };
+      }
+    } catch (lookupError) {
+      recordAttempt('LOOKUP_FAILED', { error: lookupError.message });
+    }
+    return {
+      ok: false,
+      client_order_id: clientOrderId,
+      ambiguous: true,
+      error: `Order outcome unknown; open orders were checked and no matching order was found. Do not retry automatically. ${err.message}`,
+    };
   }
+}
+
+async function kiteFetchOpenOrders() {
+  const headers = getKiteHeaders();
+  if (!headers) throw new Error('Kite API Key / Access Token missing.');
+  const resp = await brokerOrderFetch('https://api.kite.trade/orders', {
+    headers,
+    timeoutMs: 8000,
+    requireStaticIp: true,
+  });
+  const body = await resp.json();
+  if (resp.status !== 200 || body.status !== 'success') {
+    throw new Error(body.message || `Kite HTTP ${resp.status}`);
+  }
+  return body.data || [];
 }
 
 async function kiteModifySlOrder(orderId, qty, newTrigger, newLimitPrice) {
@@ -170,6 +317,7 @@ async function kiteModifySlOrder(orderId, qty, newTrigger, newLimitPrice) {
       headers,
       body: form,
       timeoutMs: 12000,
+      requireStaticIp: true,
     });
     const body = await resp.json();
     if (resp.status === 200 && body.status === 'success') {
@@ -189,6 +337,7 @@ async function kiteCancelOrder(orderId) {
       method: 'DELETE',
       headers,
       timeoutMs: 12000,
+      requireStaticIp: true,
     });
     const body = await resp.json();
     return {
@@ -205,7 +354,11 @@ async function kiteFetchOrderInfo(orderId) {
   const headers = getKiteHeaders();
   if (!headers || !orderId) return null;
   try {
-    const resp = await fetch(`https://api.kite.trade/orders/${orderId}`, { headers });
+    const resp = await brokerOrderFetch(`https://api.kite.trade/orders/${orderId}`, {
+      headers,
+      timeoutMs: 8000,
+      requireStaticIp: true,
+    });
     const body = await resp.json();
     if (resp.status === 200 && Array.isArray(body.data) && body.data.length) {
       return body.data[body.data.length - 1];
@@ -220,7 +373,9 @@ class AutoPilotDaemon {
   constructor() {
     this.timer = null;
     this.stepping = false;
-    this.state = this.defaultState();
+    const defaults = this.defaultState();
+    this.state = loadDaemonState(defaults);
+    this.state.closed_trades = getClosedTrades();
   }
 
   defaultState() {
@@ -232,6 +387,7 @@ class AutoPilotDaemon {
       sim_clock: '2026-10-19 09:30',
       risk_profile: { ...DEFAULT_RISK_PROFILE },
       enabled_strategies: [...ALL_STRATEGIES],
+      strategy_acceptance: null,
       watchlist: [...LIQUID_UNIVERSE],
       regime: {
         regime: 'SCANNING',
@@ -249,7 +405,9 @@ class AutoPilotDaemon {
         consecutive_losses: 0,
         kill_switch_triggered: false,
         open_positions: {},
+        trade_to_trade_excluded: [],
       },
+      reconciliation: { ok: true, differences: {}, checked_at: null },
       closed_trades: [],
       latest_signals: [],
       audit_log: [],
@@ -258,9 +416,16 @@ class AutoPilotDaemon {
   }
 
   logEvent(level, message) {
-    const entry = { time: nowIstParts().hhmmss, level, message };
+    const now = nowIstParts();
+    const entry = { time: now.hhmmss, level, message };
     this.state.audit_log.unshift(entry);
     this.state.audit_log = this.state.audit_log.slice(0, 80);
+    appendAuditEvent({ timestamp: `${now.date} ${now.hhmmss}`, level, message });
+    this.save();
+  }
+
+  save() {
+    saveDaemonState(this.state);
   }
 
   updateConfig({ executionMode, riskProfile, enabledStrategies, pollSeconds }) {
@@ -277,35 +442,85 @@ class AutoPilotDaemon {
     if (pollSeconds && Number(pollSeconds) >= 5 && Number(pollSeconds) <= 120) {
       this.state.poll_seconds = parseInt(pollSeconds, 10);
     }
+    this.save();
     return this.getPublicState();
   }
 
-  async start(executionMode = null) {
-    if (executionMode) this.state.execution_mode = executionMode;
+  recordStrategyAcceptance(dataset, report) {
+    this.state.strategy_acceptance = {
+      dataset,
+      assessed_at: new Date().toISOString(),
+      out_of_sample: report.out_of_sample === true,
+      by_strategy: Object.fromEntries(
+        ALL_STRATEGIES.map((strategy) => {
+          const stats = report.by_strategy?.[strategy] || {};
+          return [
+            strategy,
+            {
+              trades: Number(stats.trades || 0),
+              expectancy_net_r: Number(stats.expectancy_net_r || 0),
+              trade_sharpe: Number(stats.trade_sharpe || 0),
+              acceptance_passed: Boolean(stats.acceptance_passed),
+            },
+          ];
+        })
+      ),
+    };
+    this.save();
+    return this.state.strategy_acceptance;
+  }
 
-    if (this.state.execution_mode === 'kite_live') {
+  async start(executionMode = null) {
+    const requestedMode = executionMode || this.state.execution_mode;
+    if (!['live_paper', 'kite_live', 'replay_sim'].includes(requestedMode)) {
+      return { ok: false, error: `Unsupported execution mode: ${requestedMode}` };
+    }
+
+    if (requestedMode === 'kite_live') {
+      const compliance = getIntegrations(false).compliance || {};
+      if (!compliance.self_certified) {
+        return { ok: false, error: 'KITE LIVE is disabled until broker algo onboarding and self-certification are completed.' };
+      }
+      if (!compliance.strategy_id || compliance.strategy_id.length > 20) {
+        return { ok: false, error: 'Configure the broker-approved Strategy ID (maximum 20 characters) before arming live trading.' };
+      }
+      if (!getZeroIpConfig().active) {
+        return { ok: false, error: 'KITE LIVE is disabled until the approved Zero IP static IPv6 route is configured and enabled.' };
+      }
       const headers = getKiteHeaders();
-      if (headers) {
-        const acct = await fetchKitePositionsAndMargins();
-        if (!acct) {
-          this.logEvent('WARN', 'Kite session check skipped/unreachable — running KITE LIVE in simulated execution mode.');
-        } else {
-          const cash = Number(acct.available_cash || 0);
-          if (cash < MIN_LIVE_CASH_INR) {
-            return {
-              ok: false,
-              error: `Cannot arm KITE LIVE: Zerodha available cash is Rs ${cash.toFixed(2)} (minimum Rs ${MIN_LIVE_CASH_INR.toFixed(0)} needed for fee-viable sizing). Add funds in Zerodha, or run LIVE PAPER mode.`,
-            };
-          }
-        }
-      } else {
-        this.logEvent(
-          'INFO',
-          'Access token ignored — KITE LIVE Auto-Pilot armed in token-free dry-run mode (orders & SL simulated locally).'
+      if (!headers) {
+        return { ok: false, error: 'Kite API Key and current-session OAuth access token are required for live trading.' };
+      }
+      const acct = await fetchKitePositionsAndMargins();
+      if (!acct) {
+        return { ok: false, error: 'Could not verify the current Kite session and broker positions; live trading remains disarmed.' };
+      }
+      const cash = Number(acct.available_cash || 0);
+      if (cash < MIN_LIVE_CASH_INR) {
+        return {
+          ok: false,
+          error: `Cannot arm KITE LIVE: Zerodha available cash is Rs ${cash.toFixed(2)} (minimum Rs ${MIN_LIVE_CASH_INR.toFixed(0)} needed for fee-viable sizing).`,
+        };
+      }
+      const evidence = this.state.strategy_acceptance;
+      const failedStrategies = (this.state.enabled_strategies || ALL_STRATEGIES).filter((strategy) => {
+        const stats = evidence?.by_strategy?.[strategy];
+        return (
+          evidence?.out_of_sample !== true ||
+          Number(stats?.trades || 0) < 200 ||
+          Number(stats?.expectancy_net_r || 0) <= 0.05 ||
+          Number(stats?.trade_sharpe || 0) <= 0.5
         );
+      });
+      if (failedStrategies.length) {
+        return {
+          ok: false,
+          error: `Live trading requires out-of-sample results for every enabled strategy (at least 200 trades, expectancy > 0.05R net, and trade Sharpe > 0.5). Failed: ${failedStrategies.join(', ')}.`,
+        };
       }
     }
 
+    this.state.execution_mode = requestedMode;
     const today = nowIstParts().date;
     if (this.state.execution_mode !== 'replay_sim' && this.state.session_date !== today) {
       this.resetDay(today);
@@ -323,6 +538,7 @@ class AutoPilotDaemon {
       this.logEvent('INFO', 'Order Egress: Direct (enable Snipy Zero IP in Settings for SEBI static IPv6 whitelisting).');
     }
     this.logEvent('INFO', `Auto-Pilot STARTED in [${this.state.execution_mode.toUpperCase()}] mode.`);
+    this.save();
     this.scheduleNextTick(100);
     return { ok: true, state: this.getPublicState() };
   }
@@ -356,7 +572,13 @@ class AutoPilotDaemon {
   }
 
   resetDay(newDate = null) {
+    if (Object.keys(this.state.day_state.open_positions || {}).length > 0) {
+      throw new Error('Cannot reset the trading day while positions remain open.');
+    }
     const d = newDate || nowIstParts().date;
+    if (d === this.state.session_date) {
+      throw new Error('Daily counters and the kill switch can only reset on a new trading date.');
+    }
     this.state.session_date = d;
     this.state.sim_clock = '2026-10-19 09:30';
     this.state.day_state = {
@@ -369,6 +591,7 @@ class AutoPilotDaemon {
       consecutive_losses: 0,
       kill_switch_triggered: false,
       open_positions: {},
+      trade_to_trade_excluded: [],
     };
     this.state.closed_trades = [];
     this.logEvent('INFO', `Session counters & Kill-Switch reset for ${d}.`);
@@ -390,7 +613,12 @@ class AutoPilotDaemon {
       await this.closePosition(sym, pos, ltp, reason);
     }
     this.logEvent('CRITICAL', `KILL-SWITCH ENGAGED (${reason}): All positions flattened & trading locked.`);
-    return { ok: true, state: this.getPublicState() };
+    const remaining = Object.keys(dstate.open_positions || {});
+    return {
+      ok: remaining.length === 0,
+      error: remaining.length ? `Could not confirm exits for: ${remaining.join(', ')}` : undefined,
+      state: this.getPublicState(),
+    };
   }
 
   async stepCycle() {
@@ -401,12 +629,48 @@ class AutoPilotDaemon {
       const prof = mergeRiskProfile(this.state.risk_profile);
       const dstate = this.state.day_state;
       const metaMap = loadNiftyMetadata();
+      let entriesHalted = false;
+
+      if (execMode === 'kite_live') {
+        const account = await fetchKitePositionsAndMargins();
+        let reconciliation;
+        if (!account || !Array.isArray(account.positions)) {
+          reconciliation = {
+            ok: false,
+            differences: { broker: 'Broker positions unavailable' },
+            checked_at: new Date().toISOString(),
+          };
+          if (JSON.stringify(this.state.reconciliation?.differences) !== JSON.stringify(reconciliation.differences)) {
+            this.logEvent('CRITICAL', 'Broker reconciliation unavailable; new entries halted.');
+          }
+        } else {
+          reconciliation = reconcilePositions(dstate.open_positions, account.positions);
+          reconciliation.checked_at = new Date().toISOString();
+          if (!reconciliation.ok && JSON.stringify(this.state.reconciliation?.differences) !== JSON.stringify(reconciliation.differences)) {
+            this.logEvent(
+              'CRITICAL',
+              `Broker/local position mismatch; new entries halted: ${JSON.stringify(reconciliation.differences)}`
+            );
+          }
+        }
+        this.state.reconciliation = reconciliation;
+        entriesHalted = !reconciliation.ok;
+      } else {
+        this.state.reconciliation = { ok: true, differences: {}, checked_at: new Date().toISOString() };
+      }
 
       let nowHhmm;
+      let sessionDate;
       let candleMap;
       if (execMode === 'replay_sim') {
         const curClock = this.state.sim_clock || '2026-10-19 09:30';
+        [sessionDate] = curClock.split(' ');
         nowHhmm = curClock.split(' ')[1].slice(0, 5);
+        const sessionCheck = checkMarketSession(sessionDate, nowHhmm);
+        if (!sessionCheck.ok) {
+          this.logEvent('WARN', `Cycle skipped: ${sessionCheck.reason}`);
+          return this.getPublicState();
+        }
         candleMap = this.fetchReplayUniverse(curClock);
 
         const [datePart, timePart] = curClock.split(' ');
@@ -422,7 +686,27 @@ class AutoPilotDaemon {
           this.state.sim_clock = `${datePart} ${nextHm}`;
         }
       } else {
-        nowHhmm = nowIstParts().hhmm;
+        const now = nowIstParts();
+        sessionDate = now.date;
+        nowHhmm = now.hhmm;
+        const sessionCheck = checkMarketSession(sessionDate, nowHhmm);
+        if (!sessionCheck.ok) {
+          if (this.state._last_session_warning !== sessionCheck.reason) {
+            this.logEvent('WARN', `Cycle skipped: ${sessionCheck.reason}`);
+            this.state._last_session_warning = sessionCheck.reason;
+          }
+          return this.getPublicState();
+        }
+        this.state._last_session_warning = null;
+        if (execMode === 'kite_live' && !hasNseHolidayCalendar()) {
+          if (!this.state._holiday_calendar_warning) {
+            this.logEvent('CRITICAL', 'NSE holiday calendar is missing; existing positions remain managed, new entries are halted.');
+            this.state._holiday_calendar_warning = true;
+          }
+          entriesHalted = true;
+        } else {
+          this.state._holiday_calendar_warning = false;
+        }
         candleMap = await this.fetchLiveUniverse();
       }
 
@@ -455,8 +739,13 @@ class AutoPilotDaemon {
           }
         }
 
-        const hiCheck = execMode === 'replay_sim' ? bar.high : ltp;
-        const loCheck = execMode === 'replay_sim' ? bar.low : ltp;
+        const hiCheck = Number(bar.high);
+        const loCheck = Number(bar.low);
+        if (!Number.isFinite(hiCheck) || !Number.isFinite(loCheck)) {
+          this.logEvent('CRITICAL', `${sym} has invalid live/replay bar high-low; position management skipped.`);
+          unrealizedSum += netMtm;
+          continue;
+        }
 
         if (isLong && loCheck <= pos.current_stop) {
           await this.closePosition(sym, pos, pos.current_stop, pos.be_locked ? 'TRAILED_STOP' : 'STOP_LOSS');
@@ -529,17 +818,44 @@ class AutoPilotDaemon {
       // 4. Execute Top Qualified Signals
       if (
         !dstate.kill_switch_triggered &&
+        !entriesHalted &&
+        this.state.reconciliation.ok &&
         nowHhmm >= prof.no_entry_before &&
         nowHhmm <= prof.no_entry_after &&
         dstate.trades_taken < parseInt(prof.max_trades_per_day, 10) &&
         Object.keys(openPositions).length < parseInt(prof.max_concurrent_positions, 10)
       ) {
         for (const sig of candidates) {
+          if (!this.state.running || dstate.kill_switch_triggered) break;
           if (Object.keys(openPositions).length >= parseInt(prof.max_concurrent_positions, 10)) break;
           if (dstate.trades_taken >= parseInt(prof.max_trades_per_day, 10)) break;
           if (sig.score < 70) continue;
 
           const sMeta = metaMap[sig.symbol] || {};
+          const symbolCandles = candleMap[sig.symbol] || [];
+          const previousDay = symbolCandles.filter((bar) => String(bar.ist || '').slice(0, 10) < sessionDate).at(-1);
+          const circuitBandPct = Number(sMeta.band);
+          const previousClose = Number(previousDay?.close || 0);
+          const circuitBand =
+            circuitBandPct > 0 && previousClose > 0
+              ? {
+                  lower: previousClose * (1 - circuitBandPct / 100),
+                  upper: previousClose * (1 + circuitBandPct / 100),
+                }
+              : null;
+          if (execMode === 'kite_live' && !circuitBand) {
+            entriesHalted = true;
+            this.state._circuit_band_warnings ||= {};
+            if (!this.state._circuit_band_warnings[sig.symbol]) {
+              this.logEvent('CRITICAL', `${sig.symbol} circuit-band data is unavailable; live entry blocked.`);
+              this.state._circuit_band_warnings[sig.symbol] = true;
+            }
+            continue;
+          }
+          if (circuitBand) {
+            this.state._circuit_band_warnings ||= {};
+            this.state._circuit_band_warnings[sig.symbol] = false;
+          }
           const sized = sizeAndValidateSignal({
             symbol: sig.symbol,
             side: sig.side,
@@ -550,6 +866,7 @@ class AutoPilotDaemon {
             riskProfile: entryProf,
             dayState: dstate,
             nowHhmm,
+            circuitBand,
           });
           if (!sized.approved) continue;
 
@@ -560,17 +877,27 @@ class AutoPilotDaemon {
       return this.getPublicState();
     } finally {
       this.stepping = false;
+      this.save();
     }
   }
 
   async openPosition(sig, sized, execMode, nowHhmm) {
     const sym = sized.symbol;
-    const qty = sized.qty;
+    let qty = sized.qty;
     let fillPrice = sized.entry;
     let kiteEntryId = null;
     let kiteSlId = null;
 
     const hasLiveKiteToken = execMode === 'kite_live' && Boolean(getKiteHeaders());
+    if (execMode === 'kite_live' && !hasLiveKiteToken) {
+      this.logEvent('CRITICAL', `Live entry blocked for ${sym}: Kite session is unavailable.`);
+      this.state.reconciliation = {
+        ok: false,
+        differences: { [sym]: 'Kite session unavailable' },
+        checked_at: new Date().toISOString(),
+      };
+      return;
+    }
     if (hasLiveKiteToken) {
       const entRes = await kitePlaceMisOrder({
         symbol: sym,
@@ -585,14 +912,58 @@ class AutoPilotDaemon {
       }
       kiteEntryId = entRes.order_id;
       await new Promise((r) => setTimeout(r, 900));
-      const info = await kiteFetchOrderInfo(kiteEntryId);
-      if (info && info.status === 'REJECTED') {
+      let info = await kiteFetchOrderInfo(kiteEntryId);
+      if (info?.status === 'REJECTED') {
         this.logEvent('ERROR', `Kite rejected ${sym} (${info.status_message})`);
         return;
       }
-      if (info && Number(info.average_price || 0) > 0) {
-        fillPrice = Number(info.average_price);
+      if (info?.status !== 'COMPLETE') {
+        const cancel = await this.cancelOrderAndVerify(kiteEntryId);
+        if (cancel.status === 'COMPLETE') {
+          info = cancel.orderInfo;
+        } else if (cancel.status === 'CANCELLED' && Number(info?.filled_quantity || 0) > 0) {
+          qty = Number(info.filled_quantity);
+        } else {
+          this.state.reconciliation = {
+            ok: false,
+            differences: { [sym]: `Entry order outcome unconfirmed (${cancel.status})` },
+            checked_at: new Date().toISOString(),
+          };
+          this.logEvent('CRITICAL', `${sym} entry order could not be confirmed or cancelled; new entries halted.`);
+          return;
+        }
       }
+      if (!info || Number(info.average_price || 0) <= 0) {
+        this.state.reconciliation = {
+          ok: false,
+          differences: { [sym]: 'Entry fill price unavailable' },
+          checked_at: new Date().toISOString(),
+        };
+        this.logEvent('CRITICAL', `${sym} entry fill price is unavailable; new entries halted.`);
+        return;
+      }
+      fillPrice = Number(info.average_price);
+
+      const position = {
+        ...sized,
+        qty,
+        notional_inr: roundNum(fillPrice * qty, 2),
+        entry: fillPrice,
+        last_price: fillPrice,
+        current_stop: sized.stop,
+        be_locked: false,
+        strategy: sig.strategy,
+        score: sig.score,
+        rationale: sig.rationale,
+        entry_time: nowHhmm,
+        unrealized_pnl_inr: -sized.charges_inr,
+        kite_entry_order_id: kiteEntryId,
+        kite_entry_client_order_id: entRes.client_order_id,
+        kite_sl_order_id: null,
+      };
+      this.state.day_state.open_positions[sym] = position;
+      this.state.day_state.trades_taken += 1;
+      this.save();
 
       const slRes = await kitePlaceMisOrder({
         symbol: sym,
@@ -605,15 +976,58 @@ class AutoPilotDaemon {
       });
       if (slRes.ok) {
         kiteSlId = slRes.order_id;
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        const slInfo = await kiteFetchOrderInfo(kiteSlId);
+        if (!slInfo || !['OPEN', 'TRIGGER PENDING'].includes(String(slInfo.status).toUpperCase())) {
+          const cancel = await this.cancelOrderAndVerify(kiteSlId);
+          if (cancel.status === 'COMPLETE') {
+            await this.recordClosedPosition(
+              sym,
+              position,
+              Number(cancel.orderInfo?.average_price || sized.stop),
+              'KITE_EXCHANGE_SL_FILLED'
+            );
+            return;
+          }
+          if (!cancel.ok) {
+            this.state.reconciliation = {
+              ok: false,
+              differences: { [sym]: `Protective stop status and cancellation unconfirmed (${cancel.status})` },
+              checked_at: new Date().toISOString(),
+            };
+            this.logEvent('CRITICAL', `${sym} stop status/cancellation unconfirmed; no exit sent to avoid double fill.`);
+            return;
+          }
+          this.logEvent('CRITICAL', `Exchange SL status for ${sym} is invalid; stop cancellation verified, emergency flattening.`);
+          const emergency = await this.flattenUnprotectedPosition(sym, position, sized.exit_transaction);
+          if (!emergency.ok) {
+            this.state.reconciliation = {
+              ok: false,
+              differences: { [sym]: `Unprotected entry; emergency flatten failed: ${emergency.error}` },
+              checked_at: new Date().toISOString(),
+            };
+            this.logEvent('CRITICAL', `${sym} may remain open without a verified stop; new entries halted.`);
+          }
+          return;
+        }
+        position.kite_sl_order_id = kiteSlId;
+        position.kite_sl_client_order_id = slRes.client_order_id;
+        this.logEvent(
+          'TRADE',
+          `ENTERED ${sized.side} ${qty} ${sym} @ ₹${fillPrice.toFixed(2)} [${sig.strategy}] with verified exchange stop.`
+        );
+        return;
       } else {
         this.logEvent('CRITICAL', `Exchange SL failed on ${sym} (${slRes.error}) — emergency flattening entry!`);
-        await kitePlaceMisOrder({
-          symbol: sym,
-          transactionType: sized.exit_transaction,
-          qty,
-          orderType: 'MARKET',
-          tag: 'thanvish_emg',
-        });
+        const emergency = await this.flattenUnprotectedPosition(sym, position, sized.exit_transaction);
+        if (!emergency.ok) {
+          this.state.reconciliation = {
+            ok: false,
+            differences: { [sym]: `Protective stop placement and emergency flatten failed: ${emergency.error}` },
+            checked_at: new Date().toISOString(),
+          };
+          this.logEvent('CRITICAL', `${sym} may remain open without a protective stop; new entries halted.`);
+        }
         return;
       }
     } else {
@@ -645,6 +1059,24 @@ class AutoPilotDaemon {
       'TRADE',
       `ENTERED ${sized.side} ${qty} ${sym} @ ₹${fillPrice.toFixed(2)} [${sig.strategy}] | SL ₹${sized.stop.toFixed(2)} | TGT ₹${sized.target.toFixed(2)} | MaxRisk ₹${sized.net_max_loss_inr.toFixed(0)}`
     );
+  }
+
+  async flattenUnprotectedPosition(sym, position, transactionType) {
+    const flattenRes = await kitePlaceMisOrder({
+      symbol: sym,
+      transactionType,
+      qty: position.qty,
+      orderType: 'MARKET',
+      tag: 'thanvish_emg',
+    });
+    if (!flattenRes.ok) return { ok: false, error: flattenRes.error };
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    const info = await kiteFetchOrderInfo(flattenRes.order_id);
+    if (!info || info.status !== 'COMPLETE' || Number(info.average_price || 0) <= 0) {
+      return { ok: false, error: 'Emergency flatten fill could not be confirmed.' };
+    }
+    await this.recordClosedPosition(sym, position, Number(info.average_price), 'EMERGENCY_UNPROTECTED_ENTRY');
+    return { ok: true };
   }
 
   async maybeUpgradeTrailingStop(sym, pos, hiCheck, loCheck, execMode) {
@@ -684,14 +1116,37 @@ class AutoPilotDaemon {
 
     if (newStop !== null && newStop !== pos.current_stop) {
       const oldStop = pos.current_stop;
-      pos.current_stop = newStop;
       if (execMode === 'kite_live' && getKiteHeaders() && pos.kite_sl_order_id && !String(pos.kite_sl_order_id).startsWith('SIM-')) {
         const buf = Math.max(pos.tick * 3, newStop * 0.004);
         const lim = roundToNseTick(isLong ? newStop - buf : newStop + buf, isLong ? 'down' : 'up');
-        await kiteModifySlOrder(pos.kite_sl_order_id, pos.qty, newStop, lim);
+        const modified = await kiteModifySlOrder(pos.kite_sl_order_id, pos.qty, newStop, lim);
+        if (!modified.ok) {
+          this.state.reconciliation = {
+            ok: false,
+            differences: { [sym]: `Protective stop modification failed: ${modified.error}` },
+            checked_at: new Date().toISOString(),
+          };
+          this.logEvent('CRITICAL', `${sym} protective stop modification failed; new entries halted.`);
+          return;
+        }
       }
+      pos.current_stop = newStop;
       this.logEvent('RISK', `${sym} (${pos.side}): Stop trailed ₹${oldStop.toFixed(2)} -> ₹${newStop.toFixed(2)} (${reasonLbl}).`);
     }
+  }
+
+  async cancelOrderAndVerify(orderId) {
+    let status = 'UNKNOWN';
+    let orderInfo = null;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      await kiteCancelOrder(orderId);
+      orderInfo = await kiteFetchOrderInfo(orderId);
+      status = String(orderInfo?.status || 'UNKNOWN').toUpperCase();
+      if (status === 'CANCELLED') return { ok: true, status, orderInfo };
+      if (status === 'COMPLETE') return { ok: false, status, orderInfo };
+      if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+    return { ok: false, status, orderInfo };
   }
 
   async closePosition(sym, pos, refExitPrice, reason) {
@@ -700,7 +1155,24 @@ class AutoPilotDaemon {
 
     if (execMode === 'kite_live' && getKiteHeaders()) {
       if (pos.kite_sl_order_id && !String(pos.kite_sl_order_id).startsWith('SIM-')) {
-        await kiteCancelOrder(pos.kite_sl_order_id);
+        const cancel = await this.cancelOrderAndVerify(pos.kite_sl_order_id);
+        if (!cancel.ok) {
+          if (cancel.status === 'COMPLETE') {
+            const fill = Number(cancel.orderInfo?.average_price || pos.current_stop);
+            await this.recordClosedPosition(sym, pos, fill, 'KITE_EXCHANGE_SL_FILLED');
+            return;
+          }
+          this.state.reconciliation = {
+            ok: false,
+            differences: { [sym]: `Protective stop cancellation unverified (${cancel.status})` },
+            checked_at: new Date().toISOString(),
+          };
+          this.logEvent(
+            'CRITICAL',
+            `${sym} stop cancellation could not be verified after two retries; exit halted to prevent double fill.`
+          );
+          return;
+        }
       }
       const exRes = await kitePlaceMisOrder({
         symbol: sym,
@@ -709,13 +1181,27 @@ class AutoPilotDaemon {
         orderType: 'MARKET',
         tag: 'thanvish_ext',
       });
-      if (exRes.ok) {
-        await new Promise((r) => setTimeout(r, 700));
-        const info = await kiteFetchOrderInfo(exRes.order_id);
-        if (info && Number(info.average_price || 0) > 0) {
-          exitFill = Number(info.average_price);
-        }
+      if (!exRes.ok) {
+        this.state.reconciliation = {
+          ok: false,
+          differences: { [sym]: `Exit order outcome uncertain: ${exRes.error}` },
+          checked_at: new Date().toISOString(),
+        };
+        this.logEvent('CRITICAL', `${sym} live exit was not confirmed; local position remains open.`);
+        return;
       }
+      await new Promise((r) => setTimeout(r, 700));
+      const info = await kiteFetchOrderInfo(exRes.order_id);
+      if (!info || info.status !== 'COMPLETE' || Number(info.average_price || 0) <= 0) {
+        this.state.reconciliation = {
+          ok: false,
+          differences: { [sym]: 'Exit order fill could not be confirmed' },
+          checked_at: new Date().toISOString(),
+        };
+        this.logEvent('CRITICAL', `${sym} live exit fill could not be confirmed; local position remains open.`);
+        return;
+      }
+      exitFill = Number(info.average_price);
     } else if (reason !== 'TARGET_HIT') {
       const tSz = pos.tick;
       exitFill = roundToNseTick(pos.side === 'LONG' ? refExitPrice - tSz : refExitPrice + tSz);
@@ -747,7 +1233,12 @@ class AutoPilotDaemon {
         ? (this.state.sim_clock || '').split(' ').pop()
         : nowIstParts().hhmm;
 
-    this.state.closed_trades.unshift({
+    const tradeDate =
+      this.state.execution_mode === 'replay_sim'
+        ? (this.state.sim_clock || '').split(' ')[0]
+        : nowIstParts().date;
+    const trade = {
+      date: tradeDate,
       symbol: sym,
       side: pos.side,
       strategy: pos.strategy,
@@ -760,8 +1251,16 @@ class AutoPilotDaemon {
       charges_inr: ch.total,
       net_pnl_inr: netPnl,
       reason,
+    };
+    appendClosedTrade({
+      tradeDate,
+      timestamp: new Date().toISOString(),
+      details: trade,
     });
+    this.state.closed_trades.unshift(trade);
     delete dstate.open_positions[sym];
+    const exclusions = dstate.trade_to_trade_excluded || (dstate.trade_to_trade_excluded = []);
+    if (!exclusions.includes(sym.toUpperCase())) exclusions.push(sym.toUpperCase());
     this.logEvent(
       'EXIT',
       `CLOSED ${pos.side} ${qty} ${sym} @ ₹${exitFill.toFixed(2)} (${reason}) | Net PnL: ${netPnl >= 0 ? '+' : ''}₹${netPnl.toFixed(2)} (Charges ₹${ch.total.toFixed(2)})`
@@ -772,7 +1271,9 @@ class AutoPilotDaemon {
     const bundle = loadOfflineBundle();
     const cutoffTs = parseIstToEpoch(simClock);
     const out = {};
-    for (const sym of this.state.watchlist || LIQUID_UNIVERSE) {
+    const watch = [...new Set(this.state.watchlist || LIQUID_UNIVERSE)];
+    this.checkWatchlistLength(watch);
+    for (const sym of watch) {
       const doc = bundle[sym];
       if (doc?.candles?.length) {
         const sliced = doc.candles.filter((c) => c.time <= cutoffTs);
@@ -783,7 +1284,8 @@ class AutoPilotDaemon {
   }
 
   async fetchLiveUniverse() {
-    const watch = (this.state.watchlist || LIQUID_UNIVERSE).slice(0, 12);
+    const watch = [...new Set(this.state.watchlist || LIQUID_UNIVERSE)];
+    this.checkWatchlistLength(watch);
     await fetchFyersQuotes(watch);
     const results = await Promise.allSettled(
       watch.map(async (s) => {
@@ -797,7 +1299,25 @@ class AutoPilotDaemon {
         out[r.value[0]] = r.value[1];
       }
     }
+    const missing = watch.filter((symbol) => !out[symbol]);
+    if (missing.length) {
+      this.logEvent('WARN', `Live candles unavailable for ${missing.length} symbols: ${missing.join(', ')}.`);
+    }
     return out;
+  }
+
+  checkWatchlistLength(watch) {
+    if (watch.length !== LIQUID_UNIVERSE.length) {
+      if (!this.state._watchlist_length_warning) {
+        this.logEvent(
+          'WARN',
+          `Watchlist length ${watch.length} differs from fixed universe length ${LIQUID_UNIVERSE.length}.`
+        );
+        this.state._watchlist_length_warning = true;
+      }
+      return;
+    }
+    this.state._watchlist_length_warning = false;
   }
 
   getPublicState() {

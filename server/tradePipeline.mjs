@@ -22,6 +22,7 @@ import {
   nseTickSize,
   roundNum,
   roundToNseTick,
+  sizeAndValidateSignal,
 } from './riskController.mjs';
 
 let lastBuiltPipeline = null;
@@ -351,8 +352,9 @@ export function buildTradePipeline({
   const activeMode = mode || integ.mode || 'replay';
   const clock = replayClock || integ.replay_clock || '2026-10-19 10:15';
 
-  let rawHm = activeMode === 'replay' && clock.includes(' ') ? clock.split(' ')[1].slice(0, 5) : nowIstParts().hhmm;
-  if (rawHm < '09:30' || rawHm > '14:45') rawHm = '10:15';
+  const rawHm = activeMode === 'replay' && clock.includes(' ')
+    ? clock.split(' ')[1].slice(0, 5)
+    : nowIstParts().hhmm;
 
   const entry = roundToNseTick(Number(entryPrice), 'nearest');
   const tick = nseTickSize(entry);
@@ -385,6 +387,7 @@ export function buildTradePipeline({
   const flatBy = cas ? '15:00' : '15:10';
   const bandPct = sMeta.band || null;
   const upperCircuit = bandPct && prevClose ? roundToNseTick(Number(prevClose) * (1 + bandPct / 100.0), 'down') : null;
+  const lowerCircuit = bandPct && prevClose ? roundToNseTick(Number(prevClose) * (1 - bandPct / 100.0), 'up') : null;
 
   const planDoc = {
     symbol: sym,
@@ -403,16 +406,52 @@ export function buildTradePipeline({
     entry_time: rawHm,
   };
 
-  // Rupee Position Sizer (`india-budget`)
-  const capital = Number(budgetInr || cfg.budget || pf.cash || 50000);
-  const maxLossBudget = Number(cfg.max_loss_per_trade_inr || 500);
-  const maxByCash = Math.floor((capital * 0.98) / entry);
-  let shares = Math.max(1, Math.min(maxByCash, Math.floor(maxLossBudget / riskPs)));
-  while (shares > 1) {
-    const chTest = computeZerodhaMisCharges('LONG', entry, stop, shares);
-    if (riskPs * shares + chTest.total <= maxLossBudget + 1) break;
-    shares -= 1;
-  }
+  // Rupee sizing and all configured pre-trade risk gates.
+  const capital = Number(budgetInr || cfg.budget || pf.cash || 30000);
+  const openPositions = Object.fromEntries(
+    (pf.positions || []).map((position) => {
+      const positionSymbol = String(position.symbol || position.ticker || '').toUpperCase();
+      const positionQty = Number(position.shares || position.qty || 0);
+      return [
+        positionSymbol,
+        {
+          side: 'LONG',
+          qty: positionQty,
+          notional_inr: positionQty * Number(position.avg_cost || position.price || 0),
+        },
+      ];
+    })
+  );
+  const riskSizing = sizeAndValidateSignal({
+    symbol: sym,
+    side: 'LONG',
+    entryPrice: entry,
+    rawStop: stop,
+    rawTarget: target,
+    circuitBand: bandPct && prevClose ? { lower: lowerCircuit, upper: upperCircuit } : null,
+    cas,
+    nowHhmm: rawHm,
+    riskProfile: {
+      capital_inr: capital,
+      max_leverage: cfg.max_leverage || 2.0,
+      risk_per_trade_pct: (Number(cfg.max_loss_per_trade_inr || 300) / capital) * 100,
+      daily_loss_limit_pct: (Number(cfg.max_daily_loss_inr || 600) / capital) * 100,
+      max_trades_per_day: cfg.max_trades_per_day || 3,
+      max_concurrent_positions: 2,
+      min_net_rr: cfg.min_reward_risk || 1.45,
+      max_charge_to_risk_pct: 20,
+      no_entry_before: '09:30',
+      no_entry_after: '13:30',
+      cas_flat_by: '15:00',
+      non_cas_flat_by: '15:10',
+    },
+    dayState: {
+      trades_taken: pf.trades_today || 0,
+      realized_pnl_inr: pf.realized_pnl_today || 0,
+      open_positions: openPositions,
+    },
+  });
+  let shares = riskSizing.approved ? riskSizing.qty : 0;
   const charges = computeZerodhaMisCharges('LONG', entry, stop, shares);
   const positionInr = roundNum(shares * entry, 2);
   const maxLossInr = roundNum(riskPs * shares + charges.total, 2);
@@ -441,24 +480,13 @@ export function buildTradePipeline({
     orders: [orderProposal],
   };
 
-  // Pre-trade risk gate (`india-risk`)
-  const reasons = [];
+  // Unknown circuit limits cannot be treated as permission to trade.
+  const reasons = [...(riskSizing.reasons || [])];
   const warnings = [];
-  const minRr = Number(cfg.min_reward_risk || 1.0);
-  const maxDailyLoss = Number(cfg.max_daily_loss_inr || 1500);
-  const maxTrades = Number(cfg.max_trades_per_day || 3);
-
-  if (rewardRisk < minRr) {
-    reasons.push(`Reward:Risk ${rewardRisk}R is below configured minimum ${minRr}R.`);
-  }
-  if (pf.trades_today >= maxTrades) {
-    reasons.push(`Daily trade limit reached (${pf.trades_today}/${maxTrades}).`);
-  }
-  if (pf.realized_pnl_today <= -maxDailyLoss) {
-    reasons.push(`Daily loss limit breached (₹${pf.realized_pnl_today.toFixed(2)} <= -₹${maxDailyLoss}).`);
-  }
-  if (positionInr > pf.cash * 5) {
-    reasons.push(`Order value ₹${positionInr.toFixed(0)} exceeds available MIS buying power.`);
+  if (!bandPct || !prevClose) {
+    reasons.push('NSE circuit band data is unavailable; entry is blocked.');
+  } else if (entry <= lowerCircuit || entry >= upperCircuit) {
+    reasons.push('Entry is at or beyond the applicable NSE circuit band.');
   }
   if (charges.total / Math.max(maxLossInr, 1) > 0.2) {
     warnings.push(`Zerodha charges (₹${charges.total.toFixed(2)}) exceed 20% of planned trade risk.`);
@@ -510,13 +538,25 @@ export function executePaperOrBrokerOrder({
   index = 1,
   userConfirmation = 'yes',
   fillPrice = null,
+  approvedOrder = null,
+  approvedRisk = null,
 }) {
   if (!['yes', 'approve', 'confirm'].includes(String(userConfirmation).trim().toLowerCase())) {
     return { ok: false, error: "Explicit 'yes' confirmation required." };
   }
-  const order = lastBuiltPipeline?.sizing?.orders?.[Math.max(0, index - 1)];
+  const order = approvedOrder || lastBuiltPipeline?.sizing?.orders?.[Math.max(0, index - 1)];
   if (!order) {
     return { ok: false, error: 'No pending trade plan to execute. Build a trade plan first.' };
+  }
+  const riskResult = approvedRisk || lastBuiltPipeline?.risk?.results?.find(
+    (result) => result.symbol === order.tradingsymbol
+  );
+  if (!riskResult || riskResult.verdict !== 'PASS') {
+    return {
+      ok: false,
+      error: riskResult?.reasons?.join(' ') || 'No passing pre-trade risk decision is available.',
+      risk: riskResult || null,
+    };
   }
   const price = roundToNseTick(Number(fillPrice || order.price), 'nearest');
   const qty = Number(order.quantity);
@@ -550,6 +590,19 @@ export function executePaperOrBrokerOrder({
     message: `Paper MIS BUY filled: ${qty} ${order.tradingsymbol} @ ₹${price.toFixed(2)} (SL ₹${order.stop_loss}, TGT ₹${order.target}).`,
     portfolio: pf,
   };
+}
+
+export function getPendingTradeRisk(index = 1) {
+  const order = lastBuiltPipeline?.sizing?.orders?.[Math.max(0, index - 1)];
+  if (!order) return null;
+  return lastBuiltPipeline?.risk?.results?.find((result) => result.symbol === order.tradingsymbol) || null;
+}
+
+export function getPendingTradeApproval(index = 1) {
+  const order = lastBuiltPipeline?.sizing?.orders?.[Math.max(0, index - 1)];
+  if (!order) return null;
+  const risk = lastBuiltPipeline?.risk?.results?.find((result) => result.symbol === order.tradingsymbol);
+  return risk ? { order: { ...order }, risk } : null;
 }
 
 export function flattenSymbolPosition({ symbol, exitPrice }) {

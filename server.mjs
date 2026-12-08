@@ -19,8 +19,11 @@ import {
 import {
   LIQUID_UNIVERSE,
   autopilotDaemon,
+  checkMarketSession,
   exchangeKiteRequestToken,
   getKiteLoginUrl,
+  isNseHoliday,
+  reconcilePositions,
 } from './server/autopilot.mjs';
 import {
   buildFyersAuthUrl,
@@ -30,23 +33,22 @@ import {
   getOfflineReliance60d,
   getUnifiedCandles,
   loadOfflineBundle,
-  placeKiteOrderLive,
 } from './server/providers.mjs';
 import { buildPremarketBriefing, validateTradeSetup } from './server/quantValidator.mjs';
 import { ALL_STRATEGIES, runWalkforwardBacktest } from './server/strategyEngine.mjs';
 import {
   buildTradePipeline,
-  executePaperOrBrokerOrder,
   fetchSymbolIntel,
-  flattenSymbolPosition,
   getMarketClock,
   scanMarketOrb,
 } from './server/tradePipeline.mjs';
 import { testZeroIpTunnel } from './server/zeroIpProxy.mjs';
+import { getClosedTrades } from './server/stateStore.mjs';
+import { nowIstParts } from './server/configStore.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
-const HOST = '0.0.0.0';
+const HOST = '127.0.0.1';
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -66,6 +68,61 @@ loadOfflineBundle();
 // ---------------------------------------------------------------------------
 // Core Quant Terminal API Routes
 // ---------------------------------------------------------------------------
+
+app.get('/api/health', (_req, res) => {
+  const now = nowIstParts();
+  const check = checkMarketSession(now.date, now.hhmm);
+  res.json({
+    ok: true,
+    ist_time: now.full,
+    market_open: check.ok && !isNseHoliday(now.date),
+    holiday: isNseHoliday(now.date),
+  });
+});
+
+app.get('/api/state', (_req, res) => {
+  res.json(autopilotDaemon.getPublicState());
+});
+
+app.get('/api/signals', (_req, res) => {
+  res.json({ ok: true, signals: autopilotDaemon.getPublicState().latest_signals || [] });
+});
+
+app.get('/api/positions', async (_req, res) => {
+  const account = await fetchKitePositionsAndMargins();
+  if (!account) {
+    return res.status(503).json({
+      ok: false,
+      error: 'Broker positions are unavailable; reconciliation cannot be confirmed.',
+      reconciliation: autopilotDaemon.getPublicState().reconciliation,
+    });
+  }
+  const reconciliation = reconcilePositions(
+    autopilotDaemon.state.day_state.open_positions,
+    account.positions
+  );
+  return res.json({
+    ok: reconciliation.ok,
+    positions: account.positions,
+    reconciliation,
+  });
+});
+
+app.get('/api/trades', (req, res) => {
+  const date = req.query.date ? String(req.query.date) : null;
+  if (date && !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    return res.status(400).json({ ok: false, error: 'date must use YYYY-MM-DD format.' });
+  }
+  return res.json({ ok: true, trades: getClosedTrades(date) });
+});
+
+app.get('/api/validate', async (req, res) => {
+  const symbol = String(req.query.symbol || '').trim().toUpperCase();
+  if (!symbol) return res.status(400).json({ ok: false, error: 'symbol is required.' });
+  const result = await validateTradeSetup({ symbol });
+  if (!result.ok) return res.status(404).json({ ok: false, error: result.error || 'No validation data.' });
+  return res.json({ ...result, requested_side: req.query.side ? String(req.query.side).toUpperCase() : null });
+});
 
 app.get('/api/status', async (req, res) => {
   try {
@@ -87,6 +144,26 @@ app.get('/api/status', async (req, res) => {
     });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.get('/api/settings', (_req, res) => {
+  res.json({
+    integrations: getIntegrations(true),
+    trading_config: getTradingConfig(),
+  });
+});
+
+app.put('/api/settings', (req, res) => {
+  try {
+    const body = req.body || {};
+    let integ = getIntegrations(true);
+    let cfg = getTradingConfig();
+    if (body.integrations) integ = saveIntegrations(body.integrations);
+    if (body.trading_config) cfg = saveTradingConfig(body.trading_config);
+    res.json({ ok: true, integrations: integ, trading_config: cfg });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err.message });
   }
 });
 
@@ -209,59 +286,6 @@ app.post('/api/trade/plan', (req, res) => {
   }
 });
 
-app.post('/api/trade/execute', async (req, res) => {
-  try {
-    const b = req.body || {};
-    const conf = String(b.confirmation || '').trim().toLowerCase();
-    if (!['yes', 'approve', 'confirm'].includes(conf)) {
-      return res.status(400).json({ detail: "Explicit 'yes' confirmation is required." });
-    }
-
-    if (b.route_live_kite && b.kite_ticket) {
-      const kiteRes = await placeKiteOrderLive(b.kite_ticket);
-      if (!kiteRes.ok) return res.json(kiteRes);
-      const localRes = executePaperOrBrokerOrder({
-        index: b.index || 1,
-        userConfirmation: b.confirmation,
-        fillPrice: b.fill_price ?? null,
-      });
-      return res.json({
-        ok: true,
-        live_kite: true,
-        order_id: kiteRes.order_id,
-        via_static_ip: Boolean(kiteRes.via_static_ip),
-        egress_ipv6: kiteRes.egress_ipv6 || null,
-        message: kiteRes.via_static_ip
-          ? `Order routed to Zerodha Kite via Static IPv6 ${kiteRes.egress_ipv6} (ID: ${kiteRes.order_id})`
-          : `Order routed to Zerodha Kite (ID: ${kiteRes.order_id})`,
-        portfolio: localRes.portfolio,
-      });
-    }
-
-    const result = executePaperOrBrokerOrder({
-      index: b.index || 1,
-      userConfirmation: b.confirmation,
-      fillPrice: b.fill_price ?? null,
-    });
-    return res.json(result);
-  } catch (err) {
-    return res.status(500).json({ ok: false, error: err.message });
-  }
-});
-
-app.post('/api/trade/flatten', (req, res) => {
-  try {
-    const b = req.body || {};
-    const result = flattenSymbolPosition({
-      symbol: String(b.symbol || ''),
-      exitPrice: Number(b.exit_price || 0),
-    });
-    res.json(result);
-  } catch (err) {
-    res.status(400).json({ ok: false, error: err.message });
-  }
-});
-
 app.get('/api/intel/:symbol', (req, res) => {
   const symbol = String(req.params.symbol || 'RELIANCE').trim().toUpperCase();
   res.json(fetchSymbolIntel(symbol));
@@ -271,13 +295,15 @@ app.get('/api/intel/:symbol', (req, res) => {
 // Zerodha Kite & Fyers v3 OAuth Endpoints
 // ---------------------------------------------------------------------------
 
-app.get('/api/auth/kite/login-url', (_req, res) => {
+const kiteLoginUrlHandler = (_req, res) => {
   try {
     res.json({ ok: true, login_url: getKiteLoginUrl() });
   } catch (err) {
     res.status(400).json({ detail: err.message });
   }
-});
+};
+app.get('/api/auth/kite/login-url', kiteLoginUrlHandler);
+app.post('/api/auth/kite/login-url', kiteLoginUrlHandler);
 
 app.get('/api/auth/kite/callback', async (req, res) => {
   const requestToken = String(req.query.request_token || '');
@@ -303,6 +329,12 @@ app.post('/api/auth/kite/exchange', async (req, res) => {
   const requestToken = String(req.body?.request_token || '');
   const result = await exchangeKiteRequestToken(requestToken);
   res.json(result);
+});
+
+app.post('/api/auth/kite/callback', async (req, res) => {
+  const requestToken = String(req.body?.request_token || '');
+  if (!requestToken) return res.status(400).json({ ok: false, error: 'request_token is required.' });
+  return res.json(await exchangeKiteRequestToken(requestToken));
 });
 
 app.get('/api/auth/fyers/url', (_req, res) => {
@@ -334,6 +366,22 @@ app.get('/api/auth/fyers/callback', async (req, res) => {
   return res.send(
     `<html><body style='background:#060911;color:#f43f5e;font-family:sans-serif;padding:40px'><h2>Fyers Token Exchange Failed: ${escapeHtml(result.message || JSON.stringify(result))}</h2></body></html>`
   );
+});
+
+app.post('/api/auth/fyers/callback', async (req, res) => {
+  const authCode = String(req.body?.auth_code || '');
+  if (!authCode) return res.status(400).json({ ok: false, error: 'auth_code is required.' });
+  const fyersCfg = getIntegrations(false).fyers;
+  try {
+    const result = await exchangeFyersAuthCode(fyersCfg.app_id || '', fyersCfg.secret_id || '', authCode);
+    if (result.s === 'ok' && result.access_token) {
+      saveIntegrations({ fyers: { access_token: result.access_token } });
+      return res.json({ ok: true, message: 'Fyers API v3 access token saved!' });
+    }
+    return res.status(400).json({ ok: false, error: result.message || JSON.stringify(result) });
+  } catch (err) {
+    return res.status(502).json({ ok: false, error: err.message });
+  }
 });
 
 app.post('/api/auth/fyers/exchange', async (req, res) => {
@@ -380,18 +428,17 @@ app.post('/api/autopilot/config', (req, res) => {
 });
 
 app.post('/api/autopilot/start', async (req, res) => {
-  const result = await autopilotDaemon.start(req.body?.execution_mode || null);
-  res.json(result);
+  try {
+    const result = await autopilotDaemon.start(req.body?.mode || req.body?.execution_mode || null);
+    res.status(result.ok ? 200 : 409).json(result);
+  } catch (err) {
+    res.status(409).json({ ok: false, error: err.message });
+  }
 });
 
 app.post('/api/autopilot/stop', async (_req, res) => {
   const result = await autopilotDaemon.stop();
   res.json(result);
-});
-
-app.post('/api/autopilot/step', async (_req, res) => {
-  const state = await autopilotDaemon.stepCycle();
-  res.json({ ok: true, state });
 });
 
 app.post('/api/autopilot/panic', async (_req, res) => {
@@ -400,7 +447,11 @@ app.post('/api/autopilot/panic', async (_req, res) => {
 });
 
 app.post('/api/autopilot/reset-day', (_req, res) => {
-  res.json({ ok: true, state: autopilotDaemon.resetDay() });
+  try {
+    res.json({ ok: true, state: autopilotDaemon.resetDay() });
+  } catch (err) {
+    res.status(409).json({ ok: false, error: err.message });
+  }
 });
 
 app.post('/api/backtest/run', async (req, res) => {
@@ -445,8 +496,9 @@ app.post('/api/backtest/run', async (req, res) => {
         risk_per_trade_pct: Number(b.risk_per_trade_pct ?? 1.0),
         daily_loss_limit_pct: Number(b.daily_loss_limit_pct ?? 2.0),
       },
-      enabledStrategies: b.enabled_strategies || ALL_STRATEGIES,
+      enabledStrategies: ALL_STRATEGIES,
     });
+    autopilotDaemon.recordStrategyAcceptance(dataset, report);
 
     res.json({
       ok: true,

@@ -177,58 +177,6 @@ export default function App() {
     }
   };
 
-  const handleExecuteOrder = async (routeLiveKite = false) => {
-    const orderObj = tradePlan?.sizing?.orders?.[0];
-    if (!orderObj) return;
-    try {
-      const res = await apiFetch('/api/trade/execute', {
-        method: 'POST',
-        body: JSON.stringify({
-          index: 1,
-          confirmation: 'yes',
-          fill_price: chartState?.snapshot?.last_price,
-          route_live_kite: routeLiveKite,
-          kite_ticket: orderObj,
-          mode,
-          replay_clock: replayClock,
-        }),
-      });
-      if (res.ok) {
-        setExecFeedback(res.message || 'Order filled in portfolio!');
-        if (res.portfolio) {
-          setStatusData((prev) => ({ ...prev, portfolio: res.portfolio }));
-        }
-      } else {
-        setExecFeedback(`Execution blocked: ${res.error || res.message}`);
-      }
-    } catch (err) {
-      setExecFeedback(`Error: ${err.message}`);
-    }
-  };
-
-  const handleFlatten = async (symToFlat) => {
-    const price = symToFlat === symbol && chartState?.snapshot?.last_price
-      ? chartState.snapshot.last_price
-      : tradePlan?.plan?.entry || 1000;
-    try {
-      const res = await apiFetch('/api/trade/flatten', {
-        method: 'POST',
-        body: JSON.stringify({
-          symbol: symToFlat,
-          exit_price: price,
-          mode,
-          replay_clock: replayClock,
-        }),
-      });
-      if (res.ok && res.portfolio) {
-        setStatusData((prev) => ({ ...prev, portfolio: res.portfolio }));
-        setExecFeedback(res.message || `Flattened ${symToFlat}`);
-      }
-    } catch (err) {
-      setExecFeedback(err.message);
-    }
-  };
-
   const portfolio = statusData?.portfolio || { cash: 50000, positions: [] };
   const positions = portfolio.positions || [];
 
@@ -442,7 +390,7 @@ export default function App() {
                 </div>
                 {positions.length === 0 ? (
                   <div className="empty-box">
-                    No open positions. Approve a sized ticket on the right dock to see live Entry/SL/P&amp;L directly on the chart!
+                    No broker-reconciled open positions.
                   </div>
                 ) : (
                   positions.map((pos, idx) => {
@@ -461,15 +409,7 @@ export default function App() {
                         </div>
                         <div className="w-bot">
                           <span className="w-meta">Avg {formatINR(avg)}</span>
-                          <button
-                            className="flatten-btn"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleFlatten(pSym);
-                            }}
-                          >
-                            Flatten
-                          </button>
+                          <span className="w-meta">Managed by Auto-Pilot</span>
                         </div>
                       </div>
                     );
@@ -775,29 +715,8 @@ export default function App() {
 
                 {orderProposal && (
                   <>
-                    <div className="exec-actions">
-                      <button
-                        className="primary-btn full-w"
-                        disabled={riskResult?.verdict === 'BLOCK'}
-                        onClick={() => handleExecuteOrder(false)}
-                      >
-                        {riskResult?.verdict === 'BLOCK'
-                          ? 'Blocked by india-risk'
-                          : `Approve & Fill Paper BUY ${orderProposal.quantity} ${symbol}`}
-                      </button>
-
-                      {!isPaper && riskResult?.verdict === 'PASS' && (
-                        <button
-                          className="kite-live-btn full-w"
-                          onClick={() => {
-                            if (window.confirm(`Send LIVE MIS BUY ${orderProposal.quantity} NSE:${symbol} to Zerodha Kite?`)) {
-                              handleExecuteOrder(true);
-                            }
-                          }}
-                        >
-                          Send Live Order to Zerodha Kite
-                        </button>
-                      )}
+                    <div className="hint-txt">
+                      Read-only risk preview. All orders and exits are managed by Auto-Pilot.
                     </div>
 
                     <button

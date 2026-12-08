@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly Indian Trader SQLite backup
+
+[Timer]
+OnCalendar=*-*-* 02:15:00
+Persistent=true
+Unit=indian-trader-backup.service
+
+[Install]
+WantedBy=timers.target

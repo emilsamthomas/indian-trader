@@ -89,13 +89,42 @@ export function mergeRiskProfile(overrides) {
       if (v !== null && v !== undefined && k in prof) {
         if (typeof prof[k] === 'number') {
           const parsed = Number(v);
-          if (!Number.isNaN(parsed)) prof[k] = parsed;
+          if (Number.isFinite(parsed)) prof[k] = parsed;
         } else {
           prof[k] = String(v);
         }
       }
     }
   }
+
+  const capAt = (key, min, max) => {
+    prof[key] = Math.min(max, Math.max(min, Number(prof[key])));
+  };
+  capAt('capital_inr', 0, 50000);
+  capAt('max_leverage', 1, 2);
+  capAt('max_position_pct_of_buying_power', 0, 55);
+  capAt('risk_per_trade_pct', 0, 1);
+  capAt('daily_loss_limit_pct', 0, 2);
+  capAt('max_trades_per_day', 0, 3);
+  capAt('max_concurrent_positions', 0, 2);
+  capAt('min_net_rr', 1.45, Number.MAX_SAFE_INTEGER);
+  capAt('max_charge_to_risk_pct', 0, 20);
+  prof.max_trades_per_day = Math.floor(prof.max_trades_per_day);
+  prof.max_concurrent_positions = Math.floor(prof.max_concurrent_positions);
+
+  const normalizeTime = (key, lowerBound, upperBound, defaultValue) => {
+    const time = prof[key];
+    if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time)) {
+      prof[key] = defaultValue;
+      return;
+    }
+    prof[key] = time < lowerBound ? lowerBound : time > upperBound ? upperBound : time;
+  };
+  normalizeTime('no_entry_before', '09:30', '23:59', DEFAULT_RISK_PROFILE.no_entry_before);
+  normalizeTime('no_entry_after', '00:00', '13:30', DEFAULT_RISK_PROFILE.no_entry_after);
+  normalizeTime('cas_flat_by', '00:00', '15:00', DEFAULT_RISK_PROFILE.cas_flat_by);
+  normalizeTime('non_cas_flat_by', '00:00', '15:10', DEFAULT_RISK_PROFILE.non_cas_flat_by);
+
   return prof;
 }
 
@@ -109,6 +138,7 @@ export function sizeAndValidateSignal({
   riskProfile = null,
   dayState = null,
   nowHhmm = '10:15',
+  circuitBand = null,
 }) {
   const prof = mergeRiskProfile(riskProfile);
   const dstate = dayState || {};
@@ -149,6 +179,7 @@ export function sizeAndValidateSignal({
   if (symbol.toUpperCase() in openPositions) {
     reasonsBlocked.push(`Position already open in ${symbol.toUpperCase()}.`);
   }
+  const excludedSymbols = new Set((dstate.trade_to_trade_excluded || []).map((value) => String(value).toUpperCase()));
 
   const flatBy = cas ? prof.cas_flat_by : prof.non_cas_flat_by;
   if (nowHhmm < prof.no_entry_before) {
@@ -249,6 +280,16 @@ export function sizeAndValidateSignal({
     reasonsBlocked.push(
       `Charge drag too high (${chargeToRiskPct.toFixed(1)}% of risk > ${prof.max_charge_to_risk_pct}%): move too small for <₹50k fee efficiency.`
     );
+  }
+  if (
+    circuitBand &&
+    ((Number.isFinite(Number(circuitBand.lower)) && entry <= Number(circuitBand.lower)) ||
+      (Number.isFinite(Number(circuitBand.upper)) && entry >= Number(circuitBand.upper)))
+  ) {
+    reasonsBlocked.push('Entry is at or beyond the applicable NSE circuit band.');
+  }
+  if (excludedSymbols.has(symbol.toUpperCase())) {
+    reasonsBlocked.push(`Trade-to-trade exclusion active for ${symbol.toUpperCase()}.`);
   }
 
   const chargePerShare = chTarget.total / qty + tick + grossRiskPs * 0.35;

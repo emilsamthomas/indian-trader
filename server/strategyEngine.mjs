@@ -20,6 +20,28 @@ export const ALL_STRATEGIES = [
   'SQUEEZE_CLIMAX',
 ];
 
+export function calculateStrategyAcceptance(netRValues) {
+  const values = netRValues.filter(Number.isFinite);
+  const trades = values.length;
+  const mean = trades ? values.reduce((sum, value) => sum + value, 0) / trades : 0;
+  const expectancyNetR = roundNum(mean, 3);
+  const variance = trades > 1
+    ? values.reduce((sum, value) => sum + (value - mean) ** 2, 0) / (trades - 1)
+    : 0;
+  const standardDeviation = Math.sqrt(variance);
+  const sharpe = standardDeviation > 0
+    ? roundNum(mean / standardDeviation, 3)
+    : 0;
+
+  return {
+    trades,
+    expectancy_net_r: expectancyNetR,
+    trade_sharpe: sharpe,
+    acceptance_passed:
+      trades >= 200 && standardDeviation > 0 && mean > 0.05 && mean / standardDeviation > 0.5,
+  };
+}
+
 function sessionVwapWithBands(todayBars) {
   let cumPv = 0.0;
   let cumV = 0.0;
@@ -458,7 +480,14 @@ export function runWalkforwardBacktest({
   const equityCurve = [];
   const stratStats = {};
   for (const st of ALL_STRATEGIES) {
-    stratStats[st] = { trades: 0, wins: 0, gross_pnl: 0.0, charges: 0.0, net_pnl: 0.0 };
+    stratStats[st] = {
+      trades: 0,
+      wins: 0,
+      gross_pnl: 0.0,
+      charges: 0.0,
+      net_pnl: 0.0,
+      net_r_values: [],
+    };
   }
 
   for (const day of sortedDays) {
@@ -572,6 +601,7 @@ export function runWalkforwardBacktest({
             stratStats[st].gross_pnl = roundNum(stratStats[st].gross_pnl + grossPnl, 2);
             stratStats[st].charges = roundNum(stratStats[st].charges + ch.total, 2);
             stratStats[st].net_pnl = roundNum(stratStats[st].net_pnl + netPnl, 2);
+            stratStats[st].net_r_values.push(netR);
           }
 
           closedTrades.push({
@@ -665,6 +695,11 @@ export function runWalkforwardBacktest({
   const avgNetR = totalTrades
     ? roundNum(closedTrades.reduce((a, t) => a + t.net_r, 0) / totalTrades, 3)
     : 0.0;
+  for (const stats of Object.values(stratStats)) {
+    const acceptance = calculateStrategyAcceptance(stats.net_r_values);
+    delete stats.net_r_values;
+    Object.assign(stats, acceptance);
+  }
   const longTrades = closedTrades.filter((t) => t.side === 'LONG');
   const shortTrades = closedTrades.filter((t) => t.side === 'SHORT');
 
@@ -687,6 +722,7 @@ export function runWalkforwardBacktest({
     short_count: shortTrades.length,
     short_net_pnl_inr: roundNum(shortTrades.reduce((a, t) => a + t.net_pnl_inr, 0), 2),
     expectancy_gate_passed: avgNetR > 0 && profitFactor >= 1.15,
+    out_of_sample: true,
     by_strategy: stratStats,
     equity_curve: equityCurve,
     recent_trades: closedTrades.slice(-25),

@@ -1,0 +1,27 @@
+[Unit]
+Description=Indian Trader Quant Terminal
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=indian-trader
+Group=indian-trader
+WorkingDirectory=/opt/indian-trader
+Environment=NODE_ENV=production
+Environment=PORT=3000
+Environment=TRADER_DATA_DIR=/var/lib/indian-trader
+EnvironmentFile=/etc/indian-trader/env
+StateDirectory=indian-trader
+StateDirectoryMode=0700
+ExecStart=/usr/bin/node /opt/indian-trader/server.mjs
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/indian-trader
+
+[Install]
+WantedBy=multi-user.target

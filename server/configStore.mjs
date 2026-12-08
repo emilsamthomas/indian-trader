@@ -148,14 +148,19 @@ const integrationsState = {
     api_key: '',
     ipv6: '',
   },
+  compliance: {
+    strategy_id: '',
+    self_certified: false,
+  },
 };
 
 const tradingConfigState = {
-  budget: 50000,
-  max_loss_per_trade_inr: 500,
-  max_daily_loss_inr: 1500,
+  budget: 30000,
+  max_loss_per_trade_inr: 300,
+  max_daily_loss_inr: 600,
   max_trades_per_day: 3,
-  min_reward_risk: 1.0,
+  min_reward_risk: 1.45,
+  max_leverage: 2.0,
   paper: true,
   product: 'MIS',
   exchange: 'NSE',
@@ -214,6 +219,12 @@ export function getIntegrations(maskSecrets = false) {
   if (!data.fyers.access_token && process.env.FYERS_ACCESS_TOKEN) {
     data.fyers.access_token = process.env.FYERS_ACCESS_TOKEN;
   }
+  if (!data.compliance.strategy_id && process.env.SEBI_STRATEGY_ID) {
+    data.compliance.strategy_id = process.env.SEBI_STRATEGY_ID.trim();
+  }
+  if (process.env.SEBI_ALGO_SELF_CERTIFIED) {
+    data.compliance.self_certified = process.env.SEBI_ALGO_SELF_CERTIFIED.trim().toLowerCase() === 'true';
+  }
   if (
     (!data.zero_ip.proxy_url || data.zero_ip.proxy_url === 'https://zeroip.snipy.in:8443') &&
     process.env.ZERO_IP_PROXY_URL
@@ -271,6 +282,7 @@ export function saveIntegrations(updates) {
     for (const [k, v] of Object.entries(updates)) {
       if (v && typeof v === 'object' && !Array.isArray(v) && integrationsState[k] && typeof integrationsState[k] === 'object') {
         for (const [sk, sv] of Object.entries(v)) {
+          if (k === 'compliance' && sk === 'self_certified') continue;
           if (typeof sv === 'string' && (sv.includes('...') || sv === '***')) continue;
           const isClearableField = k === 'zero_ip' && (sk === 'ipv6' || sk === 'proxy_url');
           if (typeof sv === 'string' && !sv.trim() && !isClearableField && integrationsState[k][sk]) continue;

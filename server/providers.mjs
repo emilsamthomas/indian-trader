@@ -16,7 +16,8 @@ import {
   parseIstToEpoch,
 } from './configStore.mjs';
 import { roundNum } from './riskController.mjs';
-import { brokerOrderFetch } from './zeroIpProxy.mjs';
+import { brokerOrderFetch, getZeroIpConfig } from './zeroIpProxy.mjs';
+import { appendOrderAttempt } from './stateStore.mjs';
 
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -348,13 +349,46 @@ export function getKiteHeaders() {
   };
 }
 
-export async function placeKiteOrderLive(orderTicket) {
+export async function placeKiteOrderLive(orderTicket, clientOrderId = crypto.randomUUID()) {
+  const strategyId = String(getIntegrations(false).compliance?.strategy_id || '').trim();
+  const recordAttempt = (status, details = {}) =>
+    appendOrderAttempt({
+      clientOrderId,
+      timestamp: new Date().toISOString(),
+      status,
+      details: {
+        symbol: String(orderTicket.tradingsymbol || '').toUpperCase(),
+        transaction_type: orderTicket.transaction_type,
+        quantity: Number(orderTicket.quantity),
+        order_type: orderTicket.order_type || 'MARKET',
+        strategy_id: strategyId,
+        ...details,
+      },
+    });
   const headers = getKiteHeaders();
   if (!headers) {
     return {
-      ok: true,
-      simulated: true,
-      order_id: `KITE-SIM-${Date.now().toString().slice(-6)}`,
+      ok: false,
+      client_order_id: clientOrderId,
+      error: 'Kite API Key and current-session OAuth access token are required; live order was not simulated.',
+    };
+  }
+  const compliance = getIntegrations(false).compliance || {};
+  if (!compliance.self_certified) {
+    return { ok: false, client_order_id: clientOrderId, error: 'Broker algo onboarding and self-certification are required.' };
+  }
+  if (!strategyId || strategyId.length > 20) {
+    return {
+      ok: false,
+      client_order_id: clientOrderId,
+      error: 'Configure the broker-approved Strategy ID (maximum 20 characters).',
+    };
+  }
+  if (!getZeroIpConfig().active) {
+    return {
+      ok: false,
+      client_order_id: clientOrderId,
+      error: 'Broker order blocked: configure and enable the approved Zero IP static IPv6 route first.',
     };
   }
   const variety = orderTicket.variety || 'regular';
@@ -373,36 +407,75 @@ export async function placeKiteOrderLive(orderTicket) {
   if (orderTicket.trigger_price !== undefined && orderTicket.trigger_price !== null) {
     form.set('trigger_price', String(orderTicket.trigger_price));
   }
-  if (orderTicket.tag) {
-    form.set('tag', String(orderTicket.tag).slice(0, 20));
-  }
+  form.set('tag', strategyId);
 
+  recordAttempt('PERSISTED', { variety });
   try {
     const resp = await brokerOrderFetch(`https://api.kite.trade/orders/${variety}`, {
       method: 'POST',
       headers,
       body: form,
       timeoutMs: 12000,
+      requireStaticIp: true,
     });
     const body = await resp.json();
     if (resp.status === 200 && body.status === 'success') {
+      recordAttempt('ACKNOWLEDGED', { broker_order_id: body.data?.order_id, via_static_ip: resp.via_static_ip });
       return {
         ok: true,
         order_id: body.data?.order_id,
+        client_order_id: clientOrderId,
         via_static_ip: resp.via_static_ip,
         egress_ipv6: resp.egress_ipv6,
         raw: body,
       };
     }
+    const error = body.message || `Kite HTTP ${resp.status}`;
+    recordAttempt('REJECTED', { error, http_status: resp.status });
     return {
       ok: false,
-      error: body.message || `Kite HTTP ${resp.status}`,
+      client_order_id: clientOrderId,
+      error,
       error_type: body.error_type,
       via_static_ip: resp.via_static_ip,
       egress_ipv6: resp.egress_ipv6,
     };
   } catch (err) {
-    return { ok: false, error: err.message };
+    recordAttempt('OUTCOME_UNKNOWN', { error: err.message });
+    try {
+      const lookup = await brokerOrderFetch('https://api.kite.trade/orders', {
+        headers,
+        timeoutMs: 8000,
+        requireStaticIp: true,
+      });
+      const body = await lookup.json();
+      const found = (body.data || []).find((order) =>
+        order.tag === strategyId &&
+        String(order.tradingsymbol).toUpperCase() === String(orderTicket.tradingsymbol).toUpperCase() &&
+        String(order.transaction_type).toUpperCase() === String(orderTicket.transaction_type).toUpperCase() &&
+        Number(order.quantity) === Number(orderTicket.quantity) &&
+        String(order.order_type).toUpperCase() === String(orderTicket.order_type || 'MARKET').toUpperCase() &&
+        Date.now() - Date.parse(order.order_timestamp || '') < 120000
+      );
+      if (found) {
+        recordAttempt('RECOVERED', { broker_order_id: found.order_id });
+        return {
+          ok: true,
+          order_id: found.order_id,
+          client_order_id: clientOrderId,
+          recovered: true,
+          via_static_ip: true,
+        };
+      }
+    } catch (lookupError) {
+      recordAttempt('LOOKUP_FAILED', { error: lookupError.message });
+    }
+    return {
+      ok: false,
+      client_order_id: clientOrderId,
+      ambiguous: true,
+      error: `Order outcome unknown; do not retry automatically. ${err.message}`,
+    };
   }
 }
 

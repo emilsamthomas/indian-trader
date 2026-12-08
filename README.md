@@ -25,16 +25,23 @@ A low-latency Indian stock market (NSE/BSE) intraday research, screening, fixed-
 ## Quick Start
 
 ```powershell
-# Launch both Backend (port 8000) and Frontend (port 5173):
-.\start_dashboard.ps1
-```
-
-Or manually in two terminals:
-```powershell
-# Terminal 1 — FastAPI Backend
-.\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
-
-# Terminal 2 — React Vite Frontend
-cd frontend
+# Node.js 22.13+ is required (built-in SQLite is used for audit/ledger storage).
+npm install
 npm run dev
 ```
+
+The application serves the API and built frontend from `http://127.0.0.1:3000`. For production, run `npm run build` followed by `npm start`.
+
+## Live-trading gate
+
+Live mode stays disarmed unless all of the following are true: the current Kite OAuth session is valid, broker algo onboarding/self-certification is confirmed, a broker-approved Strategy ID is configured, and the Zero IP static IPv6 route is enabled. It also requires a walk-forward out-of-sample backtest for every enabled strategy with at least 200 trades, net expectancy above `+0.05R`, and trade-level (unannualized) Sharpe above `0.5`. Set `SEBI_ALGO_SELF_CERTIFIED=true` and `SEBI_STRATEGY_ID` only after broker approval. Broker order requests fail closed if the Zero IP route is unavailable; market-data requests remain direct.
+
+The dashboard's manual ticket is a read-only risk preview. Entries and routine exits are managed by Auto-Pilot; operators can arm, pause, or panic-flatten the daemon, but cannot place or flatten individual orders from the dashboard.
+
+Provide the operator-maintained NSE holiday calendar at `trader-in/holidays.json`, using either a JSON array of ISO dates or `{ "holidays": ["YYYY-MM-DD"] }`. Live entries halt when the calendar is missing. Position reconciliation, order attempts, closed trades, and audit events are stored under `trader-in/state/`; state snapshots are written atomically.
+
+## VPS deployment
+
+Deployment templates are in `deploy/`. Run the app as the `indian-trader` service user on loopback, use nginx TLS termination, and configure Basic Auth for `/api/autopilot/*`. Keep `/etc/indian-trader/env` root-owned with mode `0600`; never commit live credentials. Install the `sqlite3` CLI for the backup service; it uses SQLite's online backup command and prunes backups older than 14 days under the service-owned state directory. Update the example host name and TLS certificate paths in the nginx template before enabling it.
+
+Run checks with `npm test`, `npm run lint`, and `npm run build`.

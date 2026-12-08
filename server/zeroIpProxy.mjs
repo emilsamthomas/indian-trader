@@ -174,7 +174,7 @@ function openConnectTunnel({ proxyUrlStr, apiKey, ipv6, targetHost, targetPort, 
 function sendOverTlsSocket({ tlsSocket, targetUrl, method, headers, body, timeoutMs = 12000 }) {
   return new Promise((resolve, reject) => {
     let payloadBuf = null;
-    const reqHeaders = { ...(headers || {}) };
+    const reqHeaders = { ...headers };
 
     if (body !== undefined && body !== null) {
       if (body instanceof URLSearchParams) {
@@ -247,10 +247,24 @@ function sendOverTlsSocket({ tlsSocket, targetUrl, method, headers, body, timeou
  */
 export async function brokerOrderFetch(
   url,
-  { method = 'GET', headers = {}, body = undefined, timeoutMs = 12000, zeroIpOverrides = null } = {}
+  {
+    method = 'GET',
+    headers = {},
+    body = undefined,
+    timeoutMs = 12000,
+    zeroIpOverrides = null,
+    requireStaticIp = false,
+  } = {}
 ) {
   const targetUrl = new URL(url);
   const cfg = getZeroIpConfig(zeroIpOverrides);
+
+  if (requireStaticIp && !cfg.active) {
+    throw new Error('Broker order blocked: configure and enable the approved Zero IP static IPv6 route first.');
+  }
+  if (requireStaticIp && !ZERO_IP_ALLOWED_HOSTS.has(targetUrl.hostname.toLowerCase())) {
+    throw new Error(`Broker order blocked: ${targetUrl.hostname} is not on the Zero IP allowlist.`);
+  }
 
   if (cfg.active && ZERO_IP_ALLOWED_HOSTS.has(targetUrl.hostname.toLowerCase())) {
     const tlsSocket = await openConnectTunnel({
@@ -311,7 +325,7 @@ export async function brokerOrderFetch(
  * Test live Zero IP HTTPS CONNECT tunnel connectivity to an allowlisted broker host (`api.kite.trade`).
  */
 export async function testZeroIpTunnel(overrides = null) {
-  const cfg = getZeroIpConfig({ ...(overrides || {}), enabled: true });
+  const cfg = getZeroIpConfig({ ...overrides, enabled: true });
   if (!cfg.configured) {
     return {
       ok: false,

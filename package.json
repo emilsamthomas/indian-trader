@@ -7,7 +7,11 @@
     "dev": "vite build --config frontend/vite.config.js && node server.mjs",
     "build": "vite build --config frontend/vite.config.js",
     "start": "NODE_ENV=production node server.mjs",
-    "lint": "oxlint frontend/src server server.mjs"
+    "lint": "oxlint frontend/src server server.mjs",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=22.13.0"
   },
   "dependencies": {
     "express": "^5.3.0",

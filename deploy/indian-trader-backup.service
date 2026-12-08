@@ -1,0 +1,11 @@
+[Unit]
+Description=Backup Indian Trader SQLite ledger
+
+[Service]
+Type=oneshot
+User=indian-trader
+Group=indian-trader
+Environment=TRADER_DATA_DIR=/var/lib/indian-trader
+Environment=BACKUP_DIR=/var/lib/indian-trader/backups
+ExecStart=/bin/sh /opt/indian-trader/deploy/indian-trader-backup.sh
+ReadWritePaths=/var/lib/indian-trader

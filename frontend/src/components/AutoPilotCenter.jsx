@@ -3,12 +3,10 @@ import {
   AlertOctagon,
   Bot,
   CheckCircle2,
-  FastForward,
   FlaskConical,
   Lock,
   Pause,
   Play,
-  RotateCcw,
   ShieldCheck,
   Zap,
 } from 'lucide-react';
@@ -118,22 +116,14 @@ export default function AutoPilotCenter({ onSelectSymbol }) {
     setActionMsg('Auto-Pilot paused.');
   };
 
-  const handleStep = async () => {
-    await applyConfig();
-    const res = await apiFetch('/api/autopilot/step', { method: 'POST' });
-    setApState(res.state);
-  };
-
   const handlePanic = async () => {
     const res = await apiFetch('/api/autopilot/panic', { method: 'POST' });
     setApState(res.state);
-    setActionMsg('🚨 KILL-SWITCH ENGAGED: All positions flattened & engine locked.');
-  };
-
-  const handleResetDay = async () => {
-    const res = await apiFetch('/api/autopilot/reset-day', { method: 'POST' });
-    setApState(res.state);
-    setActionMsg('Daily counters & Kill-Switch unlocked.');
+    setActionMsg(
+      res.ok
+        ? 'KILL-SWITCH ENGAGED: Positions flattened and engine locked.'
+        : `KILL-SWITCH ENGAGED, but some exits remain unconfirmed: ${res.error}`
+    );
   };
 
   const toggleStrategy = (key) => {
@@ -173,6 +163,9 @@ export default function AutoPilotCenter({ onSelectSymbol }) {
   const openList = comp.open_positions_list || [];
   const netDayPnl = comp.net_day_pnl_inr || 0;
   const maxDayLoss = comp.max_daily_loss_inr || 600;
+  const strategyAcceptancePassed =
+    Object.keys(btReport?.by_strategy || {}).length > 0 &&
+    Object.values(btReport.by_strategy).every((strategy) => strategy.acceptance_passed);
 
   return (
     <div className="autopilot-page">
@@ -216,14 +209,6 @@ export default function AutoPilotCenter({ onSelectSymbol }) {
                 <Pause size={13} /> PAUSE LOOP
               </button>
             )}
-
-            <button className="secondary-btn" onClick={handleStep} title="Execute 1 immediate scan & trailing cycle">
-              <FastForward size={13} /> STEP
-            </button>
-
-            <button className="secondary-btn" onClick={handleResetDay} title="Reset daily trade counter & unlock kill-switch">
-              <RotateCcw size={13} /> RESET DAY
-            </button>
 
             <button className="panic-btn" onClick={handlePanic}>
               <AlertOctagon size={14} /> PANIC FLATTEN &amp; LOCK
@@ -336,7 +321,7 @@ export default function AutoPilotCenter({ onSelectSymbol }) {
           <div className="sub-box-title">Open MIS Positions ({openList.length})</div>
           {openList.length === 0 ? (
             <div className="hint-txt" style={{ marginBottom: 10 }}>
-              No active positions right now. Start Auto-Pilot (or click STEP in Simulator mode) to scan &amp; manage trades.
+              No active positions right now. Start Auto-Pilot to scan &amp; manage trades.
             </div>
           ) : (
             openList.map((p) => (
@@ -416,15 +401,15 @@ export default function AutoPilotCenter({ onSelectSymbol }) {
             </div>
           ) : (
             <div className="bt-results">
-              <div className={`risk-box ${btReport.expectancy_gate_passed ? 'pass' : 'block'}`}>
+              <div className={`risk-box ${strategyAcceptancePassed ? 'pass' : 'block'}`}>
                 <div className="risk-verdict-line">
                   <CheckCircle2 size={14} />
                   <strong>
-                    Expectancy Gate: {btReport.expectancy_gate_passed ? 'POSITIVE EDGE VERIFIED' : 'NEGATIVE / THIN EDGE — TUNE FILTERS'}
+                    Stage G Gate: {strategyAcceptancePassed ? 'ALL STRATEGIES PASSED' : 'NOT MET'}
                   </strong>
                 </div>
                 <div className="risk-warn">
-                  {btReport.sessions_tested} session(s) • {btReport.total_trades} trades • Win Rate {btReport.win_rate_pct}% • PF {btReport.profit_factor} • Avg {btReport.avg_net_r >= 0 ? '+' : ''}{btReport.avg_net_r}R net
+                  Walk-forward out-of-sample • {btReport.sessions_tested} session(s) • {btReport.total_trades} trades • Each strategy needs ≥200 trades, expectancy &gt;0.05R net, and trade Sharpe &gt;0.5.
                 </div>
               </div>
 
@@ -455,8 +440,9 @@ export default function AutoPilotCenter({ onSelectSymbol }) {
                   <tr>
                     <th>Strategy</th>
                     <th>Trades</th>
-                    <th>Wins</th>
-                    <th>Net PnL</th>
+                    <th>Expectancy (R)</th>
+                    <th>Trade Sharpe</th>
+                    <th>Gate</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -464,9 +450,10 @@ export default function AutoPilotCenter({ onSelectSymbol }) {
                     <tr key={st}>
                       <td>{st.replace('_REGIME', '').replace('_PULLBACK', '')}</td>
                       <td>{row.trades}</td>
-                      <td>{row.wins}</td>
-                      <td className={row.net_pnl >= 0 ? 'txt-emerald' : 'txt-rose'}>
-                        {row.net_pnl >= 0 ? '+' : ''}{formatINR(row.net_pnl)}
+                      <td>{row.expectancy_net_r >= 0 ? '+' : ''}{row.expectancy_net_r}R</td>
+                      <td>{row.trade_sharpe}</td>
+                      <td className={row.acceptance_passed ? 'txt-emerald' : 'txt-rose'}>
+                        {row.acceptance_passed ? 'PASSED' : 'NOT MET'}
                       </td>
                     </tr>
                   ))}

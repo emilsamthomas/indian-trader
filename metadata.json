@@ -1,0 +1,5 @@
+{
+  "name": "Thanvish — NSE Intraday Quant Terminal",
+  "description": "Automated NSE pre-market funnel, fixed-scale anti-FOMO charts, SMC AI trade validator, multi-strategy long/short auto-pilot, and walk-forward backtester.",
+  "requestFramePermissions": []
+}

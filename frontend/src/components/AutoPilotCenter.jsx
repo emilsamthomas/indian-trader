@@ -185,7 +185,13 @@ export default function AutoPilotCenter({ onSelectSymbol }) {
               <h3>Autonomous Multi-Strategy Execution &amp; Risk Engine (Long + Short MIS)</h3>
               <p className="sub-txt">
                 Heartbeat: <strong>{apState?.last_heartbeat_ist || 'Idle'}</strong> •{' '}
-                Regime: <strong className="txt-cyan">{regime.regime || 'READY'}</strong> ({regime.summary})
+                Regime: <strong className="txt-cyan">{regime.regime || 'READY'}</strong> ({regime.summary}) •{' '}
+                Order Egress:{' '}
+                {apState?.static_ip?.active ? (
+                  <strong className="txt-emerald">Static IPv6 ({apState.static_ip.ipv6})</strong>
+                ) : (
+                  <strong>Direct (Configure Zero IP in Settings)</strong>
+                )}
               </p>
             </div>
           </div>

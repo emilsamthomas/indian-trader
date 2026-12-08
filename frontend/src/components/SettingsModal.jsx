@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { X, Key, ShieldCheck, ExternalLink, Copy, Check } from 'lucide-react';
+import { X, Key, ShieldCheck, ExternalLink, Copy, Check, Globe } from 'lucide-react';
 import { apiFetch } from '../utils/indianFormat';
 
 export default function SettingsModal({ open, onClose, integrations, tradingConfig, onSaved }) {
@@ -18,6 +18,14 @@ export default function SettingsModal({ open, onClose, integrations, tradingConf
   const [fyersToken, setFyersToken] = useState('');
   const [fyersAuthCode, setFyersAuthCode] = useState('');
   const [geminiKey, setGeminiKey] = useState('');
+
+  const [zeroIpEnabled, setZeroIpEnabled] = useState(Boolean(integrations?.zero_ip?.enabled));
+  const [zeroIpProxyUrl, setZeroIpProxyUrl] = useState(
+    integrations?.zero_ip?.proxy_url || 'https://zeroip.snipy.in:8443'
+  );
+  const [zeroIpIpv6, setZeroIpIpv6] = useState(integrations?.zero_ip?.ipv6 || '');
+  const [zeroIpApiKey, setZeroIpApiKey] = useState('');
+  const [testingZeroIp, setTestingZeroIp] = useState(false);
 
   const [budget, setBudget] = useState(tradingConfig?.budget || 50000);
   const [maxLoss, setMaxLoss] = useState(tradingConfig?.max_loss_per_trade_inr || 500);
@@ -38,6 +46,10 @@ export default function SettingsModal({ open, onClose, integrations, tradingConf
     setFyersRedirectUri(
       integrations?.fyers?.redirect_uri || 'http://127.0.0.1:8000/api/auth/fyers/callback'
     );
+    setZeroIpEnabled(Boolean(integrations?.zero_ip?.enabled));
+    setZeroIpProxyUrl(integrations?.zero_ip?.proxy_url || 'https://zeroip.snipy.in:8443');
+    setZeroIpIpv6(integrations?.zero_ip?.ipv6 || '');
+    setZeroIpApiKey('');
     setBudget(tradingConfig?.budget || 50000);
     setMaxLoss(tradingConfig?.max_loss_per_trade_inr || 500);
     setMaxDailyLoss(tradingConfig?.max_daily_loss_inr || 1500);
@@ -70,6 +82,12 @@ export default function SettingsModal({ open, onClose, integrations, tradingConf
           gemini: {
             ...(geminiKey ? { api_key: geminiKey } : {}),
           },
+          zero_ip: {
+            enabled: zeroIpEnabled,
+            proxy_url: zeroIpProxyUrl,
+            ipv6: zeroIpIpv6,
+            ...(zeroIpApiKey ? { api_key: zeroIpApiKey } : {}),
+          },
         },
         trading_config: {
           budget: Number(budget),
@@ -84,12 +102,34 @@ export default function SettingsModal({ open, onClose, integrations, tradingConf
         method: 'POST',
         body: JSON.stringify(payload),
       });
+      setZeroIpApiKey('');
       setStatusMsg('Settings saved successfully.');
       onSaved(res);
     } catch (err) {
       setStatusMsg(`Error: ${err.message}`);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleTestZeroIp = async () => {
+    setTestingZeroIp(true);
+    setStatusMsg('');
+    try {
+      const res = await apiFetch('/api/zero-ip/test', {
+        method: 'POST',
+        body: JSON.stringify({
+          proxy_url: zeroIpProxyUrl,
+          ipv6: zeroIpIpv6,
+          ...(zeroIpApiKey ? { api_key: zeroIpApiKey } : {}),
+          target_host: 'api.kite.trade',
+        }),
+      });
+      setStatusMsg(res.ok ? res.message : `Static IP test failed: ${res.error}`);
+    } catch (err) {
+      setStatusMsg(`Static IP test error: ${err.message}`);
+    } finally {
+      setTestingZeroIp(false);
     }
   };
 
@@ -293,6 +333,66 @@ export default function SettingsModal({ open, onClose, integrations, tradingConf
                 value={geminiKey}
                 onChange={(e) => setGeminiKey(e.target.value)}
               />
+            </div>
+          </div>
+
+          <div className="settings-section settings-static-ip">
+            <div className="static-ip-head">
+              <h4><Globe size={14} /> Static IPv6 Order Proxy (Snipy Zero IP — SEBI Orders Only)</h4>
+              <label className="settings-checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={zeroIpEnabled}
+                  onChange={(e) => setZeroIpEnabled(e.target.checked)}
+                />
+                <span>Route Broker Orders via Static IPv6</span>
+              </label>
+            </div>
+            <p className="hint-txt">
+              Status:{' '}
+              {integrations?.zero_ip?.active
+                ? `Active (${integrations.zero_ip.ipv6})`
+                : integrations?.zero_ip?.configured
+                  ? 'Configured (toggle on to route orders)'
+                  : 'Not configured (direct egress)'}{' '}
+              • Only broker order API calls (place, modify, cancel) use this tunnel. Market data, quotes, OAuth, and AI stay direct.
+            </p>
+            <div className="static-ip-grid">
+              <div>
+                <label>Proxy URL</label>
+                <input
+                  type="text"
+                  placeholder="https://zeroip.snipy.in:8443"
+                  value={zeroIpProxyUrl}
+                  onChange={(e) => setZeroIpProxyUrl(e.target.value)}
+                />
+              </div>
+              <div>
+                <label>Dedicated Static IPv6 (Whitelist at Broker)</label>
+                <input
+                  type="text"
+                  placeholder="e.g. 2406:da1a:xxxx:xxxx::1"
+                  value={zeroIpIpv6}
+                  onChange={(e) => setZeroIpIpv6(e.target.value)}
+                />
+              </div>
+              <div>
+                <label>Zero IP API Key {integrations?.zero_ip?.api_key ? `(Saved: ${integrations.zero_ip.api_key})` : ''}</label>
+                <input
+                  type="password"
+                  placeholder="zero_ip_..."
+                  value={zeroIpApiKey}
+                  onChange={(e) => setZeroIpApiKey(e.target.value)}
+                />
+              </div>
+              <button
+                type="button"
+                className="secondary-btn"
+                onClick={handleTestZeroIp}
+                disabled={testingZeroIp}
+              >
+                {testingZeroIp ? 'Testing...' : 'Test Tunnel'}
+              </button>
             </div>
           </div>
 

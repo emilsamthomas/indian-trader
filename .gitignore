@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+trader-in/
+frontend/node_modules/
+frontend/dist/
+*.env
+*.local.json

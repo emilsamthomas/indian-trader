@@ -9,6 +9,7 @@ User=indian-trader
 Group=indian-trader
 WorkingDirectory=/opt/indian-trader
 Environment=NODE_ENV=production
+Environment=HOST=127.0.0.1
 Environment=PORT=3000
 Environment=TRADER_DATA_DIR=/var/lib/indian-trader
 EnvironmentFile=/etc/indian-trader/env

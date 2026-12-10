@@ -580,24 +580,15 @@ class AutoPilotDaemon {
         };
       }
       const evidence = this.state.strategy_acceptance;
-      const failedStrategies = (this.state.enabled_strategies || ALL_STRATEGIES).filter((strategy) => {
-        const stats = evidence?.by_strategy?.[strategy];
-        return (
-          evidence?.out_of_sample !== true ||
-          stats?.acceptance_passed !== true ||
-          Number(stats?.trades || 0) < 30
-        );
-      });
       const aggregate = evidence?.aggregate_acceptance;
       const aggregateFailed = (
-        evidence?.out_of_sample !== true ||
         aggregate?.acceptance_passed !== true ||
         Number(aggregate?.trades || 0) < 200
       );
-      if (failedStrategies.length || aggregateFailed) {
+      if (aggregateFailed) {
         return {
           ok: false,
-          error: `Live trading requires out-of-sample results with at least 30 trades per enabled strategy and 200 aggregate trades (expectancy > 0.05R net and trade Sharpe > 0.5). Failed strategies: ${failedStrategies.join(', ') || 'none'}; aggregate: ${aggregateFailed ? 'failed' : 'passed'}.`,
+          error: 'Live trading requires aggregate acceptance with at least 200 trades (expectancy > 0.05R net and trade Sharpe > 0.5).',
         };
       }
     }

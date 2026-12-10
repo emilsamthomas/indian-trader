@@ -171,11 +171,22 @@ test('walk-forward backtest reports the held-out split only when both partitions
     assert.equal(splitReport.split_date, dates[2]);
     assert.equal(splitReport.by_strategy.ORB_REGIME.trades, 0);
     assert.equal(splitReport.aggregate_acceptance.trades, 0);
+    assert.equal('expectancy_gate_passed' in splitReport, false);
+    assert.ok(Array.isArray(splitReport.equity_curve));
+    assert.ok(Array.isArray(splitReport.recent_trades));
 
     const unsplitReport = runWalkforwardBacktest({ symbolCandles: makeCandles(dates.slice(0, 1)) });
     assert.equal(unsplitReport.out_of_sample, false);
     assert.equal(unsplitReport.split_date, null);
     assert.equal(unsplitReport.aggregate_acceptance.trades, 0);
+
+    const compactReport = runWalkforwardBacktest({
+      symbolCandles: makeCandles(dates),
+      compact: true,
+    });
+    assert.equal('equity_curve' in compactReport, false);
+    assert.equal('recent_trades' in compactReport, false);
+    assert.deepEqual(compactReport.aggregate_acceptance, splitReport.aggregate_acceptance);
   });
 });
 

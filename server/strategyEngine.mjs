@@ -516,6 +516,7 @@ export function runWalkforwardBacktest({
   symbolCandles,
   riskProfile = null,
   enabledStrategies = null,
+  compact = false,
 }) {
   const prof = mergeRiskProfile(riskProfile);
   const metaMap = loadNiftyMetadata();
@@ -801,11 +802,12 @@ export function runWalkforwardBacktest({
     long_net_pnl_inr: roundNum(longTrades.reduce((a, t) => a + t.net_pnl_inr, 0), 2),
     short_count: shortTrades.length,
     short_net_pnl_inr: roundNum(shortTrades.reduce((a, t) => a + t.net_pnl_inr, 0), 2),
-    expectancy_gate_passed: avgNetR > 0 && profitFactor >= 1.15,
     out_of_sample: splitOccurred,
     split_date: splitDate,
     by_strategy: stratStats,
-    equity_curve: equityCurve,
-    recent_trades: closedTrades.slice(-25),
+    ...(compact ? {} : {
+      equity_curve: equityCurve,
+      recent_trades: closedTrades.slice(-25),
+    }),
   };
 }

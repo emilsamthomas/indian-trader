@@ -497,6 +497,7 @@ app.post('/api/backtest/run', async (req, res) => {
         daily_loss_limit_pct: Number(b.daily_loss_limit_pct ?? 2.0),
       },
       enabledStrategies: ALL_STRATEGIES,
+      compact: true,
     });
     autopilotDaemon.recordStrategyAcceptance(dataset, report);
 

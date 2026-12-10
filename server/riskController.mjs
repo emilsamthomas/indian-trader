@@ -78,6 +78,7 @@ export const DEFAULT_RISK_PROFILE = {
   max_concurrent_positions: 2,
   min_net_rr: 1.65,
   max_charge_to_risk_pct: 17.5,
+  min_gross_to_cost_ratio: 3.0,
   breakeven_trigger_r: 1.20,
   trail_trigger_r: 1.55,
   no_entry_before: '09:30',
@@ -86,7 +87,7 @@ export const DEFAULT_RISK_PROFILE = {
   non_cas_flat_by: '15:10',
 };
 
-export function mergeRiskProfile(overrides) {
+export function mergeRiskProfile(overrides, { allowResearchCapital = false } = {}) {
   const prof = { ...DEFAULT_RISK_PROFILE };
   if (overrides && typeof overrides === 'object') {
     for (const [k, v] of Object.entries(overrides)) {
@@ -104,7 +105,7 @@ export function mergeRiskProfile(overrides) {
   const capAt = (key, min, max) => {
     prof[key] = Math.min(max, Math.max(min, Number(prof[key])));
   };
-  capAt('capital_inr', 0, 50000);
+  capAt('capital_inr', 0, allowResearchCapital ? 50000000 : 50000);
   capAt('max_leverage', 1, 2);
   capAt('max_position_pct_of_buying_power', 0, 55);
   capAt('risk_per_trade_pct', 0, 1);
@@ -113,6 +114,7 @@ export function mergeRiskProfile(overrides) {
   capAt('max_concurrent_positions', 0, 2);
   capAt('min_net_rr', 1.45, Number.MAX_SAFE_INTEGER);
   capAt('max_charge_to_risk_pct', 0, 20);
+  capAt('min_gross_to_cost_ratio', 0, 50);
   prof.max_trades_per_day = Math.floor(prof.max_trades_per_day);
   prof.max_concurrent_positions = Math.floor(prof.max_concurrent_positions);
 
@@ -143,8 +145,9 @@ export function sizeAndValidateSignal({
   dayState = null,
   nowHhmm = '10:15',
   circuitBand = null,
+  allowResearchCapital = false,
 }) {
-  const prof = mergeRiskProfile(riskProfile);
+  const prof = mergeRiskProfile(riskProfile, { allowResearchCapital });
   const dstate = dayState || {};
   const isLong = ['LONG', 'BUY'].includes(String(side).toUpperCase());
   const direction = isLong ? 'LONG' : 'SHORT';
@@ -291,6 +294,7 @@ export function sizeAndValidateSignal({
 
   const netRr = roundNum(netTargetProfitInr / Math.max(netMaxLossInr, 0.01), 2);
   const chargeToRiskPct = roundNum((chTarget.total / Math.max(netMaxLossInr, 0.01)) * 100.0, 1);
+  const grossToCostRatio = roundNum(grossProfitInr / Math.max(chTarget.total, 0.01), 2);
 
   if (netRr < Number(prof.min_net_rr)) {
     reasonsBlocked.push(
@@ -300,6 +304,14 @@ export function sizeAndValidateSignal({
   if (chargeToRiskPct > Number(prof.max_charge_to_risk_pct)) {
     reasonsBlocked.push(
       `Charge drag too high (${chargeToRiskPct.toFixed(1)}% of risk > ${prof.max_charge_to_risk_pct}%): move too small for <₹50k fee efficiency.`
+    );
+  }
+  if (
+    Number(prof.min_gross_to_cost_ratio) > 0 &&
+    grossToCostRatio < Number(prof.min_gross_to_cost_ratio)
+  ) {
+    reasonsBlocked.push(
+      `Expected gross move (₹${grossProfitInr.toFixed(0)}) is ${grossToCostRatio.toFixed(2)}x Zerodha charges (₹${chTarget.total.toFixed(2)}; min ${Number(prof.min_gross_to_cost_ratio).toFixed(1)}x required).`
     );
   }
   if (
@@ -368,6 +380,7 @@ export function sizeAndValidateSignal({
     net_target_profit_inr: netTargetProfitInr,
     net_rr: netRr,
     charge_to_risk_pct: chargeToRiskPct,
+    gross_to_cost_ratio: grossToCostRatio,
     reasons: reasonsBlocked,
     warnings,
   };

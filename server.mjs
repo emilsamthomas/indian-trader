@@ -699,6 +699,10 @@ function parseRulePrompt(promptText = '') {
 
   const capMatch = text.match(/(?:capital|account|budget)\s*(?:=|of|is)?\s*₹?\s*(\d{4,7})/i);
   if (capMatch) parsed.capital_inr = Number(capMatch[1]);
+  const grossCostMatch = text.match(/(?:gross|move)\s*(?:>=|>=|to cost|\/cost)?\s*(\d+(?:\.\d+)?)\s*x/i);
+  if (grossCostMatch) parsed.min_gross_to_cost_ratio = Number(grossCostMatch[1]);
+  const holdoutMatch = text.match(/holdout\s*(\d+)/i);
+  if (holdoutMatch) parsed.holdout_sessions = Number(holdoutMatch[1]);
 
   const strategies = [];
   if (/\borb\b/i.test(text)) strategies.push('ORB_REGIME');
@@ -736,6 +740,7 @@ app.post('/api/backtest/run', async (req, res) => {
           ? autopilotDaemon.state.enabled_strategies
           : ALL_STRATEGIES;
 
+    const holdoutSessions = Number(b.holdout_sessions ?? 0);
     const report = runWalkforwardBacktest({
       symbolCandles,
       riskProfile: {
@@ -744,9 +749,15 @@ app.post('/api/backtest/run', async (req, res) => {
         max_leverage: Number(b.max_leverage ?? activeProfile.max_leverage ?? 2.0),
         risk_per_trade_pct: Number(b.risk_per_trade_pct ?? activeProfile.risk_per_trade_pct ?? 1.0),
         daily_loss_limit_pct: Number(b.daily_loss_limit_pct ?? activeProfile.daily_loss_limit_pct ?? 2.0),
+        min_net_rr: Number(b.min_net_rr ?? activeProfile.min_net_rr ?? 1.65),
+        min_gross_to_cost_ratio: Number(
+          b.min_gross_to_cost_ratio ?? activeProfile.min_gross_to_cost_ratio ?? 3.0
+        ),
       },
       enabledStrategies: enabledForRun,
       compact: true,
+      holdoutSessions,
+      allowResearchCapital: true,
     });
     autopilotDaemon.recordStrategyAcceptance(dataset, report);
 
@@ -795,8 +806,15 @@ app.post('/api/backtest/tune', async (req, res) => {
           activeProfile.max_charge_to_risk_pct ??
           17.5
       ),
+      min_gross_to_cost_ratio: Number(
+        b.min_gross_to_cost_ratio ??
+          nlParsed.min_gross_to_cost_ratio ??
+          activeProfile.min_gross_to_cost_ratio ??
+          3.0
+      ),
     };
 
+    const holdoutSessions = Number(b.holdout_sessions ?? nlParsed.holdout_sessions ?? 40);
     const enabledForRun =
       Array.isArray(b.enabled_strategies) && b.enabled_strategies.length
         ? b.enabled_strategies
@@ -812,6 +830,8 @@ app.post('/api/backtest/tune', async (req, res) => {
       enabledStrategies: enabledForRun,
       costMultiplier: 1.0,
       compact: true,
+      holdoutSessions,
+      allowResearchCapital: true,
     });
 
     const stressed2x = runWalkforwardBacktest({
@@ -820,6 +840,8 @@ app.post('/api/backtest/tune', async (req, res) => {
       enabledStrategies: enabledForRun,
       costMultiplier: 2.0,
       compact: true,
+      holdoutSessions,
+      allowResearchCapital: true,
     });
 
     const baseAgg = baseline.aggregate_acceptance || {};

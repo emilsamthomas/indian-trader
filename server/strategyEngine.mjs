@@ -593,8 +593,10 @@ export function runWalkforwardBacktest({
   compact = false,
   costMultiplier = 1,
   entryBarSelector = null,
+  holdoutSessions = 0,
+  allowResearchCapital = false,
 }) {
-  const prof = mergeRiskProfile(riskProfile);
+  const prof = mergeRiskProfile(riskProfile, { allowResearchCapital });
   const metaMap = loadNiftyMetadata();
   const tradeToTradeExcluded = loadTradeToTradeSymbols();
   const normalizedCostMultiplier = Number(costMultiplier);
@@ -624,10 +626,23 @@ export function runWalkforwardBacktest({
     }
   }
   const sortedDays = Array.from(daysSet).sort();
-  const splitIndex = Math.floor(sortedDays.length * 0.7);
-  const splitOccurred = splitIndex > 0 && splitIndex < sortedDays.length;
-  const splitDate = splitOccurred ? sortedDays[splitIndex] : null;
-  const outOfSampleDays = new Set(splitOccurred ? sortedDays.slice(splitIndex) : []);
+  const normalizedHoldout =
+    Number.isFinite(Number(holdoutSessions)) &&
+    Number(holdoutSessions) > 0 &&
+    sortedDays.length > Number(holdoutSessions) + 10
+      ? Math.floor(Number(holdoutSessions))
+      : 0;
+  const devDaysList = normalizedHoldout
+    ? sortedDays.slice(0, sortedDays.length - normalizedHoldout)
+    : sortedDays;
+  const holdoutDaysList = normalizedHoldout
+    ? sortedDays.slice(sortedDays.length - normalizedHoldout)
+    : [];
+  const holdoutDays = new Set(holdoutDaysList);
+  const splitIndex = Math.floor(devDaysList.length * 0.7);
+  const splitOccurred = splitIndex > 0 && splitIndex < devDaysList.length;
+  const splitDate = splitOccurred ? devDaysList[splitIndex] : null;
+  const outOfSampleDays = new Set(splitOccurred ? devDaysList.slice(splitIndex) : []);
 
   const closedTrades = [];
   const equityCurve = [];
@@ -853,6 +868,7 @@ export function runWalkforwardBacktest({
           dayState,
           nowHhmm: hhmm,
           circuitBand,
+          allowResearchCapital,
         });
         if (sized.approved) {
           dayState.open_positions[sig.symbol] = {
@@ -908,6 +924,45 @@ export function runWalkforwardBacktest({
   const longTrades = closedTrades.filter((t) => t.side === 'LONG');
   const shortTrades = closedTrades.filter((t) => t.side === 'SHORT');
 
+  const summarizeBucket = (tradesSubset, daysList) => {
+    const cnt = tradesSubset.length;
+    const w = tradesSubset.filter((t) => t.net_pnl_inr > 0);
+    const l = tradesSubset.filter((t) => t.net_pnl_inr <= 0);
+    const gross = roundNum(tradesSubset.reduce((a, t) => a + t.gross_pnl_inr, 0), 2);
+    const charges = roundNum(tradesSubset.reduce((a, t) => a + t.charges_inr, 0), 2);
+    const net = roundNum(tradesSubset.reduce((a, t) => a + t.net_pnl_inr, 0), 2);
+    const sWin = w.reduce((a, t) => a + t.net_pnl_inr, 0);
+    const sLoss = Math.abs(l.reduce((a, t) => a + t.net_pnl_inr, 0));
+    const pf = sLoss > 0 ? roundNum(sWin / sLoss, 2) : sWin > 0 ? 9.99 : 0.0;
+    const acc = calculateAggregateAcceptance(tradesSubset.map((t) => t.net_r));
+    return {
+      sessions: daysList.length,
+      start_date: daysList[0] || null,
+      end_date: daysList[daysList.length - 1] || null,
+      trades: cnt,
+      win_rate_pct: cnt ? roundNum((w.length / cnt) * 100.0, 1) : 0.0,
+      gross_pnl_inr: gross,
+      total_charges_inr: charges,
+      net_pnl_inr: net,
+      profit_factor: pf,
+      expectancy_net_r: acc.expectancy_net_r,
+      trade_sharpe: acc.trade_sharpe,
+    };
+  };
+
+  const holdoutSummary = normalizedHoldout
+    ? summarizeBucket(
+        closedTrades.filter((t) => holdoutDays.has(t.date)),
+        holdoutDaysList
+      )
+    : null;
+  const devSummary = normalizedHoldout
+    ? summarizeBucket(
+        closedTrades.filter((t) => !holdoutDays.has(t.date)),
+        devDaysList
+      )
+    : null;
+
   return {
     sessions_tested: equityCurve.length,
     starting_capital_inr: startEquity,
@@ -930,6 +985,7 @@ export function runWalkforwardBacktest({
     short_net_pnl_inr: roundNum(shortTrades.reduce((a, t) => a + t.net_pnl_inr, 0), 2),
     out_of_sample: splitOccurred,
     split_date: splitDate,
+    ...(normalizedHoldout ? { dev_summary: devSummary, holdout_summary: holdoutSummary } : {}),
     by_strategy: stratStats,
     ...(compact ? {} : {
       equity_curve: equityCurve,

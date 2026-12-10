@@ -1,5 +1,8 @@
 # Thanvish × India Day Trader Quant Terminal
 
+> **Standing Empirical Verdict (49 NIFTY 50 Large Caps, Real Zerodha Charges & 20% STCG):**
+> At ₹30,000 across 49 NIFTY 50 large caps, an unmanaged equal-weight buy-and-hold index (`15.48%` CAGR, `18.13%` daily MTM max drawdown, zero charges, zero STCG) beats every active rule tested — 5m intraday MIS (`-₹9,552` dev / negative even at ₹10L), high-turnover daily CNC swing (`-41.14%`), plain monthly CNC momentum (`12.79%` post-tax CAGR, `-2.69%/yr` alpha), and `QF-M1` 12-1 residual momentum (`7.96%` post-tax CAGR, `-6.87%/yr` alpha). The 200-DMA market crash gate reliably cuts true daily MTM drawdown (`-3.9` to `-7.2 pp`), and widening slot count (`K = 3 → 10`) monotonically lowers drawdown, but neither creates positive post-tax alpha inside a 49-stock large-cap universe. *(Note: current 49 constituents only; both strategies and the EW benchmark inherit survivorship bias.)*
+
 A low-latency Indian stock market (NSE/BSE) intraday research, screening, fixed-scale charting, AI setup validation, Monte Carlo simulation, and risk-gated execution dashboard combining:
 
 1. **Thanvish 4-Phase Workflow** ([r/IndiaAlgoTrading](https://www.reddit.com/r/IndiaAlgoTrading/comments/1ye6rrn/my_90day_journey_automating_premarket_research/)):

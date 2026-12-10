@@ -4,6 +4,7 @@
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { isIP } from 'node:net';
 import {
   getIntegrations,
   loadNiftyMetadata,
@@ -27,6 +28,7 @@ import {
   sizeAndValidateSignal,
 } from './riskController.mjs';
 import { ALL_STRATEGIES, classifyMarketRegime, detectSignalsForSymbol } from './strategyEngine.mjs';
+import { assertEgressFamily } from './egressGuard.mjs';
 import { brokerOrderFetch, getZeroIpConfig } from './zeroIpProxy.mjs';
 import {
   appendAuditEvent,
@@ -531,6 +533,19 @@ class AutoPilotDaemon {
       }
       if (!getZeroIpConfig().active) {
         return { ok: false, error: 'KITE LIVE is disabled until the approved Zero IP static IPv6 route is configured and enabled.' };
+      }
+      const whitelistIp = String(process.env.KITE_WHITELIST_IP || '').trim();
+      const expectedFamily = isIP(whitelistIp);
+      if (!expectedFamily) {
+        return { ok: false, error: 'KITE LIVE requires a valid KITE_WHITELIST_IP address before arming.' };
+      }
+      const egress = await assertEgressFamily(expectedFamily);
+      if (!egress.ok) {
+        this.logEvent(
+          'ERROR',
+          `KITE LIVE egress family mismatch: whitelisted ${whitelistIp} (IPv${expectedFamily}); observed ${egress.address || 'unavailable'} (IPv${egress.family || 'unknown'}).`
+        );
+        return { ok: false, error: 'KITE LIVE is disabled because Zero IP egress does not match KITE_WHITELIST_IP.' };
       }
       const headers = getKiteHeaders();
       if (!headers) {

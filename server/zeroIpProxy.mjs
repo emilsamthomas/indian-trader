@@ -231,7 +231,7 @@ function sendOverTlsSocket({ tlsSocket, targetUrl, method, headers, body, timeou
     );
 
     req.setTimeout(timeoutMs, () => {
-      req.destroy(new Error(`Broker order request via Zero IP timed out after ${timeoutMs}ms`));
+      req.destroy(new Error(`HTTP request via Zero IP timed out after ${timeoutMs}ms`));
     });
     req.on('error', (err) => reject(err));
 
@@ -319,6 +319,39 @@ export async function brokerOrderFetch(
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * Execute a GET over the configured Zero IP tunnel without falling back to
+ * direct egress. Used to verify the route against an operator-configured echo
+ * endpoint, not for broker order traffic.
+ */
+export async function zeroIpProxyGet(url, { timeoutMs = 10000 } = {}) {
+  const targetUrl = new URL(url);
+  if (targetUrl.protocol !== 'https:' || targetUrl.username || targetUrl.password) {
+    throw new Error('Zero IP egress checks require an HTTPS URL without embedded credentials.');
+  }
+
+  const cfg = getZeroIpConfig();
+  if (!cfg.active) {
+    throw new Error('Zero IP egress check blocked: configure and enable the approved Zero IP route first.');
+  }
+
+  const tlsSocket = await openConnectTunnel({
+    proxyUrlStr: cfg.proxy_url,
+    apiKey: cfg.api_key,
+    ipv6: cfg.ipv6,
+    targetHost: targetUrl.hostname,
+    targetPort: Number(targetUrl.port || 443),
+    timeoutMs,
+  });
+  return sendOverTlsSocket({
+    tlsSocket,
+    targetUrl,
+    method: 'GET',
+    headers: {},
+    timeoutMs,
+  });
 }
 
 /**

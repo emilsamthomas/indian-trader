@@ -655,7 +655,7 @@ export interface CncSwingSignal {
 }
 
 export interface CncBacktestPayload {
-  mode?: 'monthly_momentum' | 'swing';
+  mode?: 'monthly_momentum' | 'qf_m1' | 'swing';
   capital_inr?: number;
   top_k?: number;
   lookback_days?: number;
@@ -665,8 +665,11 @@ export interface CncBacktestPayload {
 
 export interface CncBacktestResponse {
   ok: boolean;
-  mode?: 'monthly_momentum' | 'swing';
+  mode?: 'monthly_momentum' | 'qf_m1' | 'swing';
   strategy?: string;
+  ranking_mode?: string;
+  market_200dma_cash_gate?: boolean;
+  cash_days_pct?: number;
   symbols_count?: number;
   sessions_tested?: number;
   date_range?: string;
@@ -676,6 +679,20 @@ export interface CncBacktestResponse {
   total_charges_inr?: number;
   max_drawdown_pct?: number;
   overall?: CncMetricsBlock;
+  post_tax?: {
+    stcg_rate_pct: number;
+    stcg_tax_inr: number;
+    net_pnl_inr: number;
+    cagr_pct: number;
+    alpha_vs_benchmark_cagr_pct: number;
+  };
+  benchmark_nifty50_ew?: {
+    name: string;
+    total_return_pct: number;
+    cagr_pct: number;
+    max_drawdown_pct: number;
+    current_above_200dma: boolean;
+  };
   in_sample?: CncMetricsBlock;
   out_of_sample?: CncMetricsBlock;
   stress_2x?: {

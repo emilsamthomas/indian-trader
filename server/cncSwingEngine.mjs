@@ -538,7 +538,128 @@ export function scanCncSwingSignals({ capitalInr = 30000, maxPositions = 3 } = {
 }
 
 /**
- * Monthly-Rebalanced Cross-Sectional Momentum (Top-K NIFTY 50 by 6M Risk-Adjusted Momentum > 200-DMA)
+/**
+ * Build an equal-weight NIFTY 50 market index from loaded daily series,
+ * plus its 200-DMA and same-window buy-and-hold benchmark stats.
+ */
+function buildEqualWeightMarketIndex(dates, seriesBySym, dateIndexBySym, activeStartIdx = 200) {
+  const n = dates.length;
+  const mktRet = Array.from({ length: n }, () => 0);
+  const mktLevel = Array.from({ length: n }, () => 100);
+  const mktSma200 = Array.from({ length: n }, () => null);
+
+  for (let dIdx = 1; dIdx < n; dIdx += 1) {
+    const today = dates[dIdx];
+    let sumR = 0;
+    let cnt = 0;
+    for (const [sym, series] of Object.entries(seriesBySym)) {
+      const idx = dateIndexBySym[sym]?.get(today);
+      if (idx !== undefined && idx >= 1 && series[idx - 1].bar.close > 0) {
+        sumR += (series[idx].bar.close - series[idx - 1].bar.close) / series[idx - 1].bar.close;
+        cnt += 1;
+      }
+    }
+    const r = cnt > 0 ? sumR / cnt : 0;
+    mktRet[dIdx] = r;
+    mktLevel[dIdx] = mktLevel[dIdx - 1] * (1 + r);
+  }
+
+  let runSum = 0;
+  for (let dIdx = 0; dIdx < n; dIdx += 1) {
+    runSum += mktLevel[dIdx];
+    if (dIdx >= 200) runSum -= mktLevel[dIdx - 200];
+    if (dIdx >= 199) mktSma200[dIdx] = runSum / 200;
+  }
+
+  const startLvl = mktLevel[activeStartIdx] || 100;
+  const endLvl = mktLevel[n - 1] || startLvl;
+  const years = Math.max((n - activeStartIdx) / 252, 0.1);
+  let peak = startLvl;
+  let maxDd = 0;
+  for (let dIdx = activeStartIdx; dIdx < n; dIdx += 1) {
+    if (mktLevel[dIdx] > peak) peak = mktLevel[dIdx];
+    const dd = peak > 0 ? ((peak - mktLevel[dIdx]) / peak) * 100 : 0;
+    if (dd > maxDd) maxDd = dd;
+  }
+  const totalRetPct = ((endLvl - startLvl) / startLvl) * 100;
+  const cagrPct = (Math.pow(endLvl / startLvl, 1 / years) - 1) * 100;
+  const lastAbove = mktSma200[n - 1] != null ? mktLevel[n - 1] >= mktSma200[n - 1] : true;
+
+  return {
+    mktRet,
+    mktLevel,
+    mktSma200,
+    benchmark: {
+      name: 'NIFTY 50 Equal-Weight Buy & Hold',
+      total_return_pct: roundNum(totalRetPct, 2),
+      cagr_pct: roundNum(cagrPct, 2),
+      max_drawdown_pct: roundNum(maxDd, 2),
+      current_above_200dma: lastAbove,
+    },
+  };
+}
+
+function computeResidualMomentumScore(series, idx, mktRet, dateToGlobalIdx, lookbackDays = 252, skipDays = 21) {
+  const endIdx = idx - skipDays;
+  const startIdx = idx - lookbackDays;
+  if (startIdx < 1 || endIdx <= startIdx + 30) return null;
+
+  const xs = [];
+  const ys = [];
+  for (let k = startIdx + 1; k <= endIdx; k += 1) {
+    const prevClose = series[k - 1].bar.close;
+    if (prevClose <= 0) continue;
+    const gIdx = dateToGlobalIdx.get(series[k].date);
+    if (gIdx === undefined) continue;
+    xs.push(mktRet[gIdx]);
+    ys.push((series[k].bar.close - prevClose) / prevClose);
+  }
+  const m = xs.length;
+  if (m < 40) return null;
+
+  let meanX = 0;
+  let meanY = 0;
+  for (let i = 0; i < m; i += 1) {
+    meanX += xs[i];
+    meanY += ys[i];
+  }
+  meanX /= m;
+  meanY /= m;
+
+  let cov = 0;
+  let varX = 0;
+  for (let i = 0; i < m; i += 1) {
+    const dx = xs[i] - meanX;
+    cov += dx * (ys[i] - meanY);
+    varX += dx * dx;
+  }
+  const beta = varX > 1e-12 ? cov / varX : 1.0;
+
+  let sumRes = 0;
+  let sumResSq = 0;
+  for (let i = 0; i < m; i += 1) {
+    const res = ys[i] - beta * xs[i];
+    sumRes += res;
+    sumResSq += res * res;
+  }
+  const meanRes = sumRes / m;
+  const resVar = Math.max(sumResSq / m - meanRes * meanRes, 1e-10);
+  const resStd = Math.sqrt(resVar);
+  const residualSharpe = (meanRes / resStd) * Math.sqrt(m);
+  const ret12_1 = (series[endIdx].bar.close - series[startIdx].bar.close) / series[startIdx].bar.close;
+
+  return {
+    score: residualSharpe,
+    beta: roundNum(beta, 2),
+    ret_pct: roundNum(ret12_1 * 100, 1),
+    residual_alpha_pct: roundNum(sumRes * 100, 1),
+  };
+}
+
+/**
+ * Monthly-Rebalanced Cross-Sectional Momentum:
+ * - rankingMode='plain_12m': 12M return / 60D vol (stock > 200-DMA)
+ * - rankingMode='residual_12_1' (QF-M1): 12-1M beta-stripped residual momentum + Market 200-DMA cash gate
  * Low-turnover (rebalances once every ~21 trading days) so Zerodha CNC STT (0.2%) + DP (₹15.34) stays minimal.
  */
 export function runCncMonthlyMomentumBacktest({
@@ -547,6 +668,8 @@ export function runCncMonthlyMomentumBacktest({
   rebalanceDays = 21,
   lookbackDays = 252,
   minBreadthPct = 0,
+  rankingMode = 'plain_12m',
+  useMarket200DmaCashGate = false,
   costMultiplier = 1.0,
   symbolCandles = null,
 } = {}) {
@@ -578,9 +701,19 @@ export function runCncMonthlyMomentumBacktest({
     return { ok: false, error: 'Insufficient daily history.' };
   }
 
-  const activeDates = dates.slice(200);
+  const dateToGlobalIdx = new Map();
+  dates.forEach((d, i) => dateToGlobalIdx.set(d, i));
+
+  const activeStartIdx = rankingMode === 'residual_12_1' ? Math.max(200, lookbackDays) : 200;
+  const activeDates = dates.slice(activeStartIdx);
   const splitIdx = Math.floor(activeDates.length * 0.7);
   const splitDate = activeDates[splitIdx];
+  const { mktRet, mktLevel, mktSma200, benchmark } = buildEqualWeightMarketIndex(
+    dates,
+    seriesBySym,
+    dateIndexBySym,
+    activeStartIdx
+  );
 
   const holdings = new Map(); // sym -> { qty, entry_price, entry_date, hold_days }
   let cash = Number(capitalInr);
@@ -588,12 +721,14 @@ export function runCncMonthlyMomentumBacktest({
   let totalCharges = 0;
   let peakEq = Number(capitalInr);
   let maxDdPct = 0;
+  let cashDays = 0;
   const isEqCurve = [];
   const oosEqCurve = [];
+  const stratLabel = rankingMode === 'residual_12_1' ? 'CNC_QF_M1_RESIDUAL' : 'CNC_MONTHLY_MOMENTUM';
 
-  for (let dIdx = 200; dIdx < dates.length; dIdx += 1) {
+  for (let dIdx = activeStartIdx; dIdx < dates.length; dIdx += 1) {
     const today = dates[dIdx];
-    const step = dIdx - 200;
+    const step = dIdx - activeStartIdx;
 
     // Mark-to-market portfolio equity
     let portVal = cash;
@@ -606,6 +741,7 @@ export function runCncMonthlyMomentumBacktest({
         portVal += pos.qty * pos.entry_price;
       }
     }
+    if (holdings.size === 0) cashDays += 1;
     if (portVal > peakEq) peakEq = portVal;
     const dd = peakEq > 0 ? ((peakEq - portVal) / peakEq) * 100 : 0;
     if (dd > maxDdPct) maxDdPct = dd;
@@ -614,7 +750,9 @@ export function runCncMonthlyMomentumBacktest({
 
     if (step % rebalanceDays !== 0) continue;
 
-    // Rank eligible symbols: close > 200-DMA, lookback return > 0, ranked by return / 60D volatility
+    const marketAbove200 = mktSma200[dIdx] != null ? mktLevel[dIdx] >= mktSma200[dIdx] : true;
+
+    // Rank eligible symbols
     const ranked = [];
     let breadthTotal = 0;
     let breadthAbove200 = 0;
@@ -624,35 +762,49 @@ export function runCncMonthlyMomentumBacktest({
       const cur = series[idx];
       breadthTotal += 1;
       if (cur.bar.close > cur.sma200) breadthAbove200 += 1;
-      const past = series[idx - lookbackDays];
-      if (!past || past.bar.close <= 0) continue;
       if (cur.bar.close <= cur.sma200) continue;
-      const retLb = (cur.bar.close - past.bar.close) / past.bar.close;
-      if (retLb <= 0) continue;
-      // 60-day volatility proxy
-      let sumSq = 0;
-      let cnt = 0;
-      for (let k = Math.max(1, idx - 60); k <= idx; k += 1) {
-        const r = (series[k].bar.close - series[k - 1].bar.close) / series[k - 1].bar.close;
-        sumSq += r * r;
-        cnt += 1;
+
+      if (rankingMode === 'residual_12_1') {
+        const res = computeResidualMomentumScore(series, idx, mktRet, dateToGlobalIdx, lookbackDays, 21);
+        if (!res || res.score <= 0) continue;
+        ranked.push({
+          sym,
+          price: cur.bar.close,
+          ret_pct: res.ret_pct,
+          score: res.score,
+          beta: res.beta,
+          residual_alpha_pct: res.residual_alpha_pct,
+        });
+      } else {
+        const past = series[idx - lookbackDays];
+        if (!past || past.bar.close <= 0) continue;
+        const retLb = (cur.bar.close - past.bar.close) / past.bar.close;
+        if (retLb <= 0) continue;
+        let sumSq = 0;
+        let cnt = 0;
+        for (let k = Math.max(1, idx - 60); k <= idx; k += 1) {
+          const r = (series[k].bar.close - series[k - 1].bar.close) / series[k - 1].bar.close;
+          sumSq += r * r;
+          cnt += 1;
+        }
+        const vol = Math.sqrt(sumSq / Math.max(1, cnt)) || 0.015;
+        ranked.push({
+          sym,
+          price: cur.bar.close,
+          ret_pct: roundNum(retLb * 100, 1),
+          score: retLb / vol,
+        });
       }
-      const vol = Math.sqrt(sumSq / Math.max(1, cnt)) || 0.015;
-      ranked.push({
-        sym,
-        price: cur.bar.close,
-        ret_pct: roundNum(retLb * 100, 1),
-        score: retLb / vol,
-      });
     }
     const marketBreadthPct = breadthTotal > 0 ? (breadthAbove200 / breadthTotal) * 100 : 100;
     ranked.sort((a, b) => b.score - a.score);
-    // Cash protection: if market breadth < minBreadthPct, hold cash instead of forcing entries
-    const activeTargetList = marketBreadthPct >= minBreadthPct ? ranked.slice(0, topK) : [];
+    const gatePass =
+      marketBreadthPct >= minBreadthPct && (!useMarket200DmaCashGate || marketAbove200);
+    const activeTargetList = gatePass ? ranked.slice(0, topK) : [];
     const targetSyms = new Set(activeTargetList.map((r) => r.sym));
 
-    // Sell holdings that fell out of Top-K (or dropped below 200-DMA)
-    for (const [sym, pos] of [...holdings.entries()]) {
+    // Sell holdings that fell out of Top-K (or cash gate triggered)
+    for (const [sym, pos] of holdings.entries()) {
       if (targetSyms.has(sym)) continue;
       const idx = dateIndexBySym[sym]?.get(today);
       const exitPx = idx !== undefined ? seriesBySym[sym][idx].bar.close : pos.entry_price;
@@ -664,7 +816,7 @@ export function runCncMonthlyMomentumBacktest({
       totalCharges += ch.total;
       closedTrades.push({
         symbol: sym,
-        strategy: 'CNC_MONTHLY_MOMENTUM',
+        strategy: stratLabel,
         entry_date: pos.entry_date,
         exit_date: today,
         qty: pos.qty,
@@ -675,7 +827,7 @@ export function runCncMonthlyMomentumBacktest({
         net_pnl_inr: roundNum(net, 2),
         net_r: roundNum(net / riskBase, 3),
         hold_days: pos.hold_days,
-        reason: 'REBALANCE_OUT',
+        reason: gatePass ? 'REBALANCE_OUT' : 'MARKET_200DMA_CASH',
       });
       holdings.delete(sym);
     }
@@ -738,32 +890,64 @@ export function runCncMonthlyMomentumBacktest({
     const idx = series.length - 1;
     if (idx < lookbackDays || !series[idx].sma200) continue;
     const cur = series[idx];
-    const past = series[idx - lookbackDays];
-    if (!past || past.bar.close <= 0 || cur.bar.close <= cur.sma200) continue;
-    const retLb = (cur.bar.close - past.bar.close) / past.bar.close;
-    if (retLb <= 0) continue;
-    let sumSq = 0;
-    let cnt = 0;
-    for (let k = Math.max(1, idx - 60); k <= idx; k += 1) {
-      const r = (series[k].bar.close - series[k - 1].bar.close) / series[k - 1].bar.close;
-      sumSq += r * r;
-      cnt += 1;
+    if (cur.bar.close <= cur.sma200) continue;
+
+    if (rankingMode === 'residual_12_1') {
+      const res = computeResidualMomentumScore(series, idx, mktRet, dateToGlobalIdx, lookbackDays, 21);
+      if (!res || res.score <= 0) continue;
+      latestRanked.push({
+        symbol: sym,
+        ltp: roundNum(cur.bar.close, 2),
+        sma200: roundNum(cur.sma200, 2),
+        ret_6m_pct: res.ret_pct,
+        beta: res.beta,
+        residual_alpha_pct: res.residual_alpha_pct,
+        score: roundNum(res.score, 2),
+        suggested_qty: Math.max(1, Math.floor((capitalInr / topK) / cur.bar.close)),
+      });
+    } else {
+      const past = series[idx - lookbackDays];
+      if (!past || past.bar.close <= 0) continue;
+      const retLb = (cur.bar.close - past.bar.close) / past.bar.close;
+      if (retLb <= 0) continue;
+      let sumSq = 0;
+      let cnt = 0;
+      for (let k = Math.max(1, idx - 60); k <= idx; k += 1) {
+        const r = (series[k].bar.close - series[k - 1].bar.close) / series[k - 1].bar.close;
+        sumSq += r * r;
+        cnt += 1;
+      }
+      const vol = Math.sqrt(sumSq / Math.max(1, cnt)) || 0.015;
+      latestRanked.push({
+        symbol: sym,
+        ltp: roundNum(cur.bar.close, 2),
+        sma200: roundNum(cur.sma200, 2),
+        ret_6m_pct: roundNum(retLb * 100, 1),
+        score: roundNum(retLb / vol, 2),
+        suggested_qty: Math.max(1, Math.floor((capitalInr / topK) / cur.bar.close)),
+      });
     }
-    const vol = Math.sqrt(sumSq / Math.max(1, cnt)) || 0.015;
-    latestRanked.push({
-      symbol: sym,
-      ltp: roundNum(cur.bar.close, 2),
-      sma200: roundNum(cur.sma200, 2),
-      ret_6m_pct: roundNum(retLb * 100, 1),
-      score: roundNum(retLb / vol, 2),
-      suggested_qty: Math.max(1, Math.floor((capitalInr / topK) / cur.bar.close)),
-    });
   }
   latestRanked.sort((a, b) => b.score - a.score);
 
+  const overallSummary = summarizeTrades(closedTrades, capitalInr, totalYears, 3);
+  const stcgTaxablePnl = closedTrades
+    .filter((t) => t.hold_days < 252)
+    .reduce((acc, t) => acc + t.net_pnl_inr, 0);
+  const stcgTaxInr = roundNum(Math.max(0, stcgTaxablePnl) * 0.2, 2);
+  const postTaxNetPnl = roundNum(overallSummary.net_pnl_inr - stcgTaxInr, 2);
+  const postTaxEndingEq = Math.max(1, capitalInr + postTaxNetPnl);
+  const postTaxCagrPct = roundNum(
+    (Math.pow(postTaxEndingEq / Math.max(capitalInr, 1), 1 / Math.max(totalYears, 0.1)) - 1) * 100,
+    2
+  );
+
   return {
     ok: true,
-    strategy: 'CNC_MONTHLY_MOMENTUM',
+    strategy: stratLabel,
+    ranking_mode: rankingMode,
+    market_200dma_cash_gate: useMarket200DmaCashGate,
+    cash_days_pct: roundNum((cashDays / Math.max(activeDates.length, 1)) * 100, 1),
     symbols_count: Object.keys(seriesBySym).length,
     sessions_tested: activeDates.length,
     date_range: `${activeDates[0]} → ${activeDates[activeDates.length - 1]}`,
@@ -773,10 +957,19 @@ export function runCncMonthlyMomentumBacktest({
     total_charges_inr: roundNum(totalCharges, 2),
     max_drawdown_pct: roundNum(maxDdPct, 2),
     cost_multiplier: costMultiplier,
-    overall: summarizeTrades(closedTrades, capitalInr, totalYears, 3),
+    overall: overallSummary,
+    post_tax: {
+      stcg_rate_pct: 20,
+      stcg_tax_inr: stcgTaxInr,
+      net_pnl_inr: postTaxNetPnl,
+      cagr_pct: postTaxCagrPct,
+      alpha_vs_benchmark_cagr_pct: roundNum(postTaxCagrPct - benchmark.cagr_pct, 2),
+    },
+    benchmark_nifty50_ew: benchmark,
     in_sample: summarizeTrades(isTrades, capitalInr, isYears, 3),
     out_of_sample: summarizeTrades(oosTrades, capitalInr, oosYears, 3),
-    current_top_picks: latestRanked.slice(0, topK),
+    current_top_picks:
+      !useMarket200DmaCashGate || benchmark.current_above_200dma ? latestRanked.slice(0, topK) : [],
     recent_trades: closedTrades.slice(-10).reverse(),
   };
 }

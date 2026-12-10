@@ -50,7 +50,7 @@ export function StrategyAcceptancePanel({
   const [rulePrompt, setRulePrompt] = useState('RS_LEADER_EOD, risk 1%, max charges 15%');
   const [tuneResult, setTuneResult] = useState<BacktestTuneResponse | null>(null);
   const [cncLabOpen, setCncLabOpen] = useState(false);
-  const [cncMode, setCncMode] = useState<'monthly_momentum' | 'swing'>('monthly_momentum');
+  const [cncMode, setCncMode] = useState<'monthly_momentum' | 'qf_m1' | 'swing'>('qf_m1');
   const [cncResult, setCncResult] = useState<CncBacktestResponse | null>(null);
 
   const historyQuery = useQuery({
@@ -390,10 +390,11 @@ export function StrategyAcceptancePanel({
               <select
                 aria-label="CNC strategy mode"
                 value={cncMode}
-                onChange={(e) => setCncMode(e.target.value as 'monthly_momentum' | 'swing')}
+                onChange={(e) => setCncMode(e.target.value as 'monthly_momentum' | 'qf_m1' | 'swing')}
                 className="px-2 py-1 text-xs bg-[#070a10] border border-[#243044] rounded text-[#e8eef7] focus:outline-none focus:border-emerald-400"
               >
-                <option value="monthly_momentum">Monthly Momentum (Top-3 · 12M &gt; 200-DMA)</option>
+                <option value="qf_m1">QF-M1 Residual Momentum (12-1M + Mkt 200-DMA Cash)</option>
+                <option value="monthly_momentum">Plain Monthly Momentum (Top-3 · 12M &gt; 200-DMA)</option>
                 <option value="swing">Daily Swing (RSI2 / RS Breakout / 50-DMA)</option>
               </select>
               <button
@@ -484,6 +485,46 @@ export function StrategyAcceptancePanel({
                   </span>
                 )}
               </div>
+              {cncResult.post_tax && cncResult.benchmark_nifty50_ew && (
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pt-1 border-t border-[#1c2b3a] text-[#cbd5e1]">
+                  <span>
+                    After 20% STCG ({formatINR(cncResult.post_tax.stcg_tax_inr)} tax):{' '}
+                    <strong
+                      className={
+                        cncResult.post_tax.cagr_pct >= 0 ? 'text-emerald-300' : 'text-red-400'
+                      }
+                    >
+                      {formatSignedINR(cncResult.post_tax.net_pnl_inr)} ({cncResult.post_tax.cagr_pct}%
+                      CAGR)
+                    </strong>
+                  </span>
+                  <span>
+                    NIFTY 50 EW Buy &amp; Hold:{' '}
+                    <strong className="text-sky-300">
+                      {cncResult.benchmark_nifty50_ew.cagr_pct}% CAGR
+                    </strong>{' '}
+                    (Max DD {cncResult.benchmark_nifty50_ew.max_drawdown_pct}%)
+                  </span>
+                  <span>
+                    Post-Tax Alpha:{' '}
+                    <strong
+                      className={
+                        cncResult.post_tax.alpha_vs_benchmark_cagr_pct >= 0
+                          ? 'text-emerald-400'
+                          : 'text-amber-400'
+                      }
+                    >
+                      {cncResult.post_tax.alpha_vs_benchmark_cagr_pct >= 0 ? '+' : ''}
+                      {cncResult.post_tax.alpha_vs_benchmark_cagr_pct}%/yr
+                    </strong>
+                  </span>
+                  {cncResult.market_200dma_cash_gate && (
+                    <span className="text-[#94a3b8]">
+                      Cash Gate: <strong>{cncResult.cash_days_pct ?? 0}%</strong> days in cash
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
           )}
 

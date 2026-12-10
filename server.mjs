@@ -897,7 +897,12 @@ app.post('/api/backtest/tune', async (req, res) => {
 app.post('/api/cnc/backtest', (req, res) => {
   try {
     const b = req.body || {};
-    const mode = b.mode === 'swing' ? 'swing' : 'monthly_momentum';
+    const mode =
+      b.mode === 'swing'
+        ? 'swing'
+        : b.mode === 'qf_m1'
+          ? 'qf_m1'
+          : 'monthly_momentum';
     const capitalInr = Math.max(5000, Number(b.capital_inr ?? 30000));
     const topK = Math.max(1, Math.min(10, Number(b.top_k ?? 3)));
     const lookbackDays = Math.max(60, Math.min(365, Number(b.lookback_days ?? 252)));
@@ -932,11 +937,16 @@ app.post('/api/cnc/backtest', (req, res) => {
       });
     }
 
+    const rankingMode = mode === 'qf_m1' ? 'residual_12_1' : 'plain_12m';
+    const useMarket200DmaCashGate = mode === 'qf_m1';
+
     const base = runCncMonthlyMomentumBacktest({
       capitalInr,
       topK,
       rebalanceDays,
       lookbackDays,
+      rankingMode,
+      useMarket200DmaCashGate,
       costMultiplier: 1.0,
     });
     if (!base.ok) return res.status(404).json(base);
@@ -945,11 +955,13 @@ app.post('/api/cnc/backtest', (req, res) => {
       topK,
       rebalanceDays,
       lookbackDays,
+      rankingMode,
+      useMarket200DmaCashGate,
       costMultiplier: 2.0,
     });
     return res.json({
       ...base,
-      mode: 'monthly_momentum',
+      mode,
       stress_2x: {
         overall: stress2x.overall,
         out_of_sample: stress2x.out_of_sample,

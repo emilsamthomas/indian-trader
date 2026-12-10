@@ -147,7 +147,7 @@ export const quantApi = {
     if (demoMode) return getDemoPositions();
     const url = `${API_BASE}/api/positions`;
     const resp = await fetch(url, {
-      headers: { 'Content-Type': 'application/json', ...buildAuthHeaders() },
+      headers: { 'Content-Type': 'application/json' },
     });
     const data = (await resp.json().catch(() => ({}))) as Partial<PositionsResponse>;
     if (resp.status === 503) {

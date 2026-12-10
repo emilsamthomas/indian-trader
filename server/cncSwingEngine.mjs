@@ -675,6 +675,7 @@ export function runCncMonthlyMomentumBacktest({
   maxPriceInr = Infinity,
   assertFullFill = false,
   holdoutSessions = 0,
+  executionMode = 'next_open',
   costMultiplier = 1.0,
   symbolCandles = null,
 } = {}) {
@@ -730,10 +731,80 @@ export function runCncMonthlyMomentumBacktest({
   const isEqCurve = [];
   const oosEqCurve = [];
   const stratLabel = rankingMode === 'residual_12_1' ? 'CNC_QF_M1_RESIDUAL' : 'CNC_MONTHLY_MOMENTUM';
+  let pendingRebalance = null; // filled at next session's OPEN when executionMode === 'next_open'
+
+  function executeRebalanceAtBar(today, activeTargetList, gatePass, priceField) {
+    const targetSyms = new Set(activeTargetList.map((r) => r.sym));
+    for (const [sym, pos] of [...holdings.entries()]) {
+      if (targetSyms.has(sym)) continue;
+      const idx = dateIndexBySym[sym]?.get(today);
+      const exitPx = idx !== undefined ? seriesBySym[sym][idx].bar[priceField] : pos.entry_price;
+      const gross = (exitPx - pos.entry_price) * pos.qty;
+      const ch = computeZerodhaCncCharges(pos.entry_price, exitPx, pos.qty, costMultiplier);
+      const net = gross - ch.total;
+      const riskBase = Math.max(pos.entry_price * pos.qty * 0.08, 1);
+      cash += pos.qty * exitPx - ch.total;
+      totalCharges += ch.total;
+      closedTrades.push({
+        symbol: sym,
+        strategy: stratLabel,
+        entry_date: pos.entry_date,
+        exit_date: today,
+        qty: pos.qty,
+        entry_price: roundNum(pos.entry_price, 2),
+        exit_price: roundNum(exitPx, 2),
+        gross_pnl_inr: roundNum(gross, 2),
+        charges_inr: ch.total,
+        net_pnl_inr: roundNum(net, 2),
+        net_r: roundNum(net / riskBase, 3),
+        hold_days: pos.hold_days,
+        reason: gatePass ? 'REBALANCE_OUT' : 'MARKET_200DMA_CASH',
+      });
+      holdings.delete(sym);
+    }
+
+    const toBuy = activeTargetList.filter((r) => !holdings.has(r.sym));
+    for (let i = 0; i < toBuy.length; i += 1) {
+      const item = toBuy[i];
+      const idx = dateIndexBySym[item.sym]?.get(today);
+      const fillPx = idx !== undefined ? seriesBySym[item.sym][idx].bar[priceField] : item.price;
+      const slotsLeft = Math.max(1, toBuy.length - i);
+      const alloc = (cash * 0.98) / slotsLeft;
+      const qty = Math.floor(alloc / fillPx);
+      if (qty <= 0) {
+        if (assertFullFill) {
+          return {
+            ok: false,
+            error: `FULL_FILL_ASSERTION_FAILED on ${today}: ${item.sym} ${priceField} ₹${fillPx.toFixed(2)} exceeds slot allocation ₹${alloc.toFixed(2)} (K=${topK}, capital=₹${capitalInr}).`,
+          };
+        }
+        continue;
+      }
+      cash -= qty * fillPx;
+      holdings.set(item.sym, {
+        qty,
+        entry_price: fillPx,
+        entry_date: today,
+        hold_days: 0,
+      });
+    }
+    return null;
+  }
 
   for (let dIdx = activeStartIdx; dIdx < dates.length; dIdx += 1) {
     const today = dates[dIdx];
     const step = dIdx - activeStartIdx;
+
+    if (executionMode === 'next_open' && pendingRebalance !== null) {
+      const fillErr = executeRebalanceAtBar(
+        today,
+        pendingRebalance.activeTargetList,
+        pendingRebalance.gatePass,
+        'open'
+      );
+      if (fillErr) return fillErr;
+      pendingRebalance = null;
+    }
 
     // Mark-to-market portfolio equity
     let portVal = cash;
@@ -817,60 +888,12 @@ export function runCncMonthlyMomentumBacktest({
     const gatePass =
       marketBreadthPct >= minBreadthPct && (!useMarket200DmaCashGate || marketAbove200);
     const activeTargetList = gatePass ? ranked.slice(0, topK) : [];
-    const targetSyms = new Set(activeTargetList.map((r) => r.sym));
 
-    // Sell holdings that fell out of Top-K (or cash gate triggered)
-    for (const [sym, pos] of holdings.entries()) {
-      if (targetSyms.has(sym)) continue;
-      const idx = dateIndexBySym[sym]?.get(today);
-      const exitPx = idx !== undefined ? seriesBySym[sym][idx].bar.close : pos.entry_price;
-      const gross = (exitPx - pos.entry_price) * pos.qty;
-      const ch = computeZerodhaCncCharges(pos.entry_price, exitPx, pos.qty, costMultiplier);
-      const net = gross - ch.total;
-      const riskBase = Math.max(pos.entry_price * pos.qty * 0.08, 1);
-      cash += pos.qty * exitPx - ch.total;
-      totalCharges += ch.total;
-      closedTrades.push({
-        symbol: sym,
-        strategy: stratLabel,
-        entry_date: pos.entry_date,
-        exit_date: today,
-        qty: pos.qty,
-        entry_price: roundNum(pos.entry_price, 2),
-        exit_price: roundNum(exitPx, 2),
-        gross_pnl_inr: roundNum(gross, 2),
-        charges_inr: ch.total,
-        net_pnl_inr: roundNum(net, 2),
-        net_r: roundNum(net / riskBase, 3),
-        hold_days: pos.hold_days,
-        reason: gatePass ? 'REBALANCE_OUT' : 'MARKET_200DMA_CASH',
-      });
-      holdings.delete(sym);
-    }
-
-    // Buy new Top-K entrants with available cash
-    const toBuy = activeTargetList.filter((r) => !holdings.has(r.sym));
-    for (let i = 0; i < toBuy.length; i += 1) {
-      const item = toBuy[i];
-      const slotsLeft = Math.max(1, toBuy.length - i);
-      const alloc = (cash * 0.98) / slotsLeft;
-      const qty = Math.floor(alloc / item.price);
-      if (qty <= 0) {
-        if (assertFullFill) {
-          return {
-            ok: false,
-            error: `FULL_FILL_ASSERTION_FAILED on ${today}: ${item.sym} price ₹${item.price.toFixed(2)} exceeds slot allocation ₹${alloc.toFixed(2)} (K=${topK}, capital=₹${capitalInr}).`,
-          };
-        }
-        continue;
-      }
-      cash -= qty * item.price;
-      holdings.set(item.sym, {
-        qty,
-        entry_price: item.price,
-        entry_date: today,
-        hold_days: 0,
-      });
+    if (executionMode === 'next_open') {
+      pendingRebalance = { activeTargetList, gatePass };
+    } else {
+      const fillErr = executeRebalanceAtBar(today, activeTargetList, gatePass, 'close');
+      if (fillErr) return fillErr;
     }
   }
 
@@ -915,11 +938,19 @@ export function runCncMonthlyMomentumBacktest({
   const holdoutTrades = holdoutStart
     ? closedTrades.filter((t) => t.exit_date >= holdoutStart)
     : [];
+  const holdoutStrictTrades = holdoutStart
+    ? closedTrades.filter((t) => t.entry_date >= holdoutStart)
+    : [];
+  const holdoutStrictCohortsN = new Set(holdoutStrictTrades.map((t) => t.entry_date)).size;
   const holdoutSummary = holdoutN
     ? {
         sessions: holdoutN,
         start_date: holdoutStart,
         end_date: activeDates[activeDates.length - 1],
+        carried_exit_trades: holdoutTrades.filter((t) => t.entry_date < holdoutStart).length,
+        strict_entry_trades: holdoutStrictTrades.length,
+        strict_rebalance_cohorts_n: holdoutStrictCohortsN,
+        strict_summary: summarizeTrades(holdoutStrictTrades, capitalInr, holdoutN / 252, 3),
         ...summarizeTrades(holdoutTrades, capitalInr, holdoutN / 252, 3),
       }
     : null;

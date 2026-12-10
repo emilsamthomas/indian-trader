@@ -51,6 +51,10 @@ if (!Number.isFinite(MARKET_PROTECTION_PCT) || MARKET_PROTECTION_PCT <= 0) {
   throw new Error('MARKET_PROTECTION_PCT must be a positive number.');
 }
 
+export function buildKiteOrderTag(clientOrderId) {
+  return `ce_${crypto.createHash('sha256').update(String(clientOrderId)).digest('hex').slice(0, 17)}`;
+}
+
 export function buildKiteOrderForm({
   symbol,
   transactionType,
@@ -58,9 +62,11 @@ export function buildKiteOrderForm({
   orderType = 'MARKET',
   price = null,
   triggerPrice = null,
+  tag,
   strategyId,
 }) {
   const normalizedOrderType = orderType.toUpperCase();
+  const orderTag = tag || strategyId;
   const form = new URLSearchParams({
     exchange: 'NSE',
     tradingsymbol: symbol.toUpperCase(),
@@ -69,7 +75,7 @@ export function buildKiteOrderForm({
     product: 'MIS',
     order_type: normalizedOrderType,
     validity: 'DAY',
-    tag: strategyId,
+    tag: orderTag,
   });
   if (normalizedOrderType === 'MARKET') {
     form.set('market_protection', String(MARKET_PROTECTION_PCT));
@@ -232,13 +238,14 @@ async function kitePlaceMisOrder({
   tag = 'thanvish_auto',
 }) {
   const clientOrderId = crypto.randomUUID();
+  const orderTag = buildKiteOrderTag(clientOrderId);
   const strategyId = String(getIntegrations(false).compliance?.strategy_id || '').trim();
   const recordAttempt = (status, details = {}) =>
     appendOrderAttempt({
       clientOrderId,
       timestamp: new Date().toISOString(),
       status,
-      details: { symbol: symbol.toUpperCase(), transactionType, qty, orderType, tag, strategyId, ...details },
+      details: { symbol: symbol.toUpperCase(), transactionType, qty, orderType, tag: orderTag, purpose_tag: tag, strategyId, ...details },
     });
   const headers = getKiteHeaders();
   if (!headers) {
@@ -261,7 +268,7 @@ async function kitePlaceMisOrder({
     orderType,
     price,
     triggerPrice,
-    strategyId,
+    tag: orderTag,
   });
 
   recordAttempt('PERSISTED');
@@ -280,24 +287,21 @@ async function kitePlaceMisOrder({
         ok: true,
         order_id: body.data?.order_id,
         client_order_id: clientOrderId,
+        tag: orderTag,
         via_static_ip: resp.via_static_ip,
         egress_ipv6: resp.egress_ipv6,
       };
     }
     const error = body.message || `HTTP ${resp.status}`;
     recordAttempt('REJECTED', { error, http_status: resp.status });
-    return { ok: false, client_order_id: clientOrderId, error };
+    return { ok: false, client_order_id: clientOrderId, tag: orderTag, error };
   } catch (err) {
     recordAttempt('OUTCOME_UNKNOWN', { error: err.message });
     try {
       const orders = await kiteFetchOpenOrders();
       const matchingOrders = orders.filter((order) => {
         const orderAgeMs = Date.now() - Date.parse(order.order_timestamp || '');
-        return order.tag === strategyId &&
-          String(order.tradingsymbol).toUpperCase() === symbol.toUpperCase() &&
-          String(order.transaction_type).toUpperCase() === transactionType.toUpperCase() &&
-          Number(order.quantity) === Number(qty) &&
-          String(order.order_type).toUpperCase() === orderType.toUpperCase() &&
+        return order.tag === orderTag &&
           orderAgeMs >= 0 &&
           orderAgeMs < 120000;
       });
@@ -308,12 +312,21 @@ async function kitePlaceMisOrder({
           ok: true,
           order_id: found.order_id,
           client_order_id: clientOrderId,
+          tag: orderTag,
           recovered: true,
           via_static_ip: true,
         };
       }
       if (matchingOrders.length > 1) {
         recordAttempt('LOOKUP_AMBIGUOUS', { matching_order_ids: matchingOrders.map(({ order_id }) => order_id) });
+        if (autopilotDaemon) {
+          autopilotDaemon.state.reconciliation = {
+            ok: false,
+            differences: { [symbol.toUpperCase()]: `Ambiguous order recovery for tag ${orderTag}` },
+            checked_at: new Date().toISOString(),
+          };
+          autopilotDaemon.logEvent('CRITICAL', `${symbol.toUpperCase()} order lookup ambiguous (${orderTag}); reconciliation marked dirty and new entries halted.`);
+        }
       }
     } catch (lookupError) {
       recordAttempt('LOOKUP_FAILED', { error: lookupError.message });
@@ -321,6 +334,7 @@ async function kitePlaceMisOrder({
     return {
       ok: false,
       client_order_id: clientOrderId,
+      tag: orderTag,
       ambiguous: true,
       error: `Order outcome unknown; open orders were checked and no matching order was found. Do not retry automatically. ${err.message}`,
     };
@@ -505,10 +519,17 @@ class AutoPilotDaemon {
   }
 
   recordStrategyAcceptance(dataset, report) {
+    const prof = mergeRiskProfile(this.state.risk_profile);
+    const capitalInr = Number(report?.starting_capital_inr ?? prof.capital_inr);
+    const reportJson = JSON.stringify(report ?? {});
+    const reportSha256 = crypto.createHash('sha256').update(reportJson).digest('hex');
     this.state.strategy_acceptance = {
       dataset,
       assessed_at: new Date().toISOString(),
       out_of_sample: report.out_of_sample === true,
+      capital_inr: capitalInr,
+      risk_profile: { ...prof, capital_inr: capitalInr },
+      report_sha256: reportSha256,
       aggregate_acceptance: {
         trades: Number(report.aggregate_acceptance?.trades || 0),
         expectancy_net_r: Number(report.aggregate_acceptance?.expectancy_net_r || 0),
@@ -532,6 +553,74 @@ class AutoPilotDaemon {
     };
     this.save();
     return this.state.strategy_acceptance;
+  }
+
+  async repairProtection() {
+    const openPositions = this.state.day_state.open_positions || {};
+    const repaired = [];
+    const failed = [];
+    for (const [sym, pos] of Object.entries(openPositions)) {
+      if (pos.opened_in_mode !== 'kite_live' || pos.protection === 'EXCHANGE') continue;
+
+      const slRes = await kitePlaceMisOrder({
+        symbol: sym,
+        transactionType: pos.exit_transaction,
+        qty: pos.qty,
+        orderType: 'SL',
+        triggerPrice: pos.current_stop ?? pos.stop,
+        price: pos.sl_order_limit_price,
+        tag: 'thanvish_sl',
+      });
+      if (slRes.ok) {
+        const kiteSlId = slRes.order_id;
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        const slInfo = await kiteFetchOrderInfo(kiteSlId);
+        if (slInfo && ['OPEN', 'TRIGGER PENDING'].includes(String(slInfo.status).toUpperCase())) {
+          pos.kite_sl_order_id = kiteSlId;
+          pos.kite_sl_client_order_id = slRes.client_order_id;
+          pos.protection = 'EXCHANGE';
+          repaired.push(sym);
+          this.logEvent('RISK', `Repaired exchange SL protection for ${sym} (${kiteSlId}).`);
+          continue;
+        }
+        const cancel = await this.cancelOrderAndVerify(kiteSlId);
+        if (cancel.status === 'COMPLETE') {
+          pos.protection = 'MISSING';
+          await this.recordClosedPosition(
+            sym,
+            pos,
+            Number(cancel.orderInfo?.average_price || pos.current_stop || pos.stop),
+            'KITE_EXCHANGE_SL_FILLED',
+            { fillSource: 'live_broker' }
+          );
+          repaired.push(sym);
+          continue;
+        }
+      }
+
+      pos.protection = 'MISSING';
+      this.state.day_state.kill_switch_triggered = true;
+      this.state.reconciliation = {
+        ok: false,
+        differences: {
+          ...this.state.reconciliation?.differences,
+          [sym]: `Repair protection failed: ${slRes.error || 'SL verification failed'}`,
+        },
+        checked_at: new Date().toISOString(),
+      };
+      failed.push(sym);
+      this.logEvent(
+        'CRITICAL',
+        `Protection repair failed for ${sym}; position marked MISSING, kill switch engaged, and entries halted.`
+      );
+    }
+    this.save();
+    return {
+      ok: failed.length === 0,
+      repaired,
+      failed,
+      error: failed.length ? `Failed to repair exchange protection for: ${failed.join(', ')}` : undefined,
+    };
   }
 
   async start(executionMode = null) {
@@ -579,7 +668,33 @@ class AutoPilotDaemon {
           error: `Cannot arm KITE LIVE: Zerodha available cash is Rs ${cash.toFixed(2)} (minimum Rs ${MIN_LIVE_CASH_INR.toFixed(0)} needed for fee-viable sizing).`,
         };
       }
+      const repair = await this.repairProtection();
+      if (!repair.ok) {
+        return {
+          ok: false,
+          error: repair.error,
+        };
+      }
       const evidence = this.state.strategy_acceptance;
+      const enabledList = (this.state.enabled_strategies && this.state.enabled_strategies.length)
+        ? this.state.enabled_strategies
+        : ALL_STRATEGIES;
+      const failedStrategies = enabledList.filter((strategy) => {
+        const stats = evidence?.by_strategy?.[strategy];
+        return (
+          !stats ||
+          stats.acceptance_passed !== true ||
+          Number(stats.trades || 0) < 30 ||
+          Number(stats.expectancy_net_r || 0) <= 0.05 ||
+          Number(stats.trade_sharpe || 0) <= 0.5
+        );
+      });
+      if (failedStrategies.length) {
+        return {
+          ok: false,
+          error: `Live trading requires per-strategy acceptance (at least 30 trades, expectancy > 0.05R net, and trade Sharpe > 0.5). Failing strategies: ${failedStrategies.join(', ')}.`,
+        };
+      }
       const aggregate = evidence?.aggregate_acceptance;
       const aggregateFailed = (
         aggregate?.acceptance_passed !== true ||
@@ -589,6 +704,13 @@ class AutoPilotDaemon {
         return {
           ok: false,
           error: 'Live trading requires aggregate acceptance with at least 200 trades (expectancy > 0.05R net and trade Sharpe > 0.5).',
+        };
+      }
+      const measuredCapital = Number(evidence?.capital_inr || 0);
+      if (!Number.isFinite(measuredCapital) || measuredCapital <= 0 || Math.abs(measuredCapital - cash) / cash > 0.25) {
+        return {
+          ok: false,
+          error: `Strategy acceptance was measured at Rs ${measuredCapital.toFixed(2)}, which differs by more than 25% from current live cash Rs ${cash.toFixed(2)}; a walk-forward re-run is needed at the current capital.`,
         };
       }
     }
@@ -685,8 +807,12 @@ class AutoPilotDaemon {
       const ltp = Number(pos.last_price || pos.entry);
       await this.closePosition(sym, pos, ltp, reason);
     }
-    this.logEvent('CRITICAL', `KILL-SWITCH ENGAGED (${reason}): All positions flattened & trading locked.`);
     const remaining = Object.keys(dstate.open_positions || {});
+    if (remaining.length === 0) {
+      this.logEvent('CRITICAL', `KILL-SWITCH ENGAGED (${reason}): All positions flattened & trading locked.`);
+    } else {
+      this.logEvent('CRITICAL', `KILL-SWITCH ENGAGED (${reason}): Trading locked; could not confirm exits for: ${remaining.join(', ')}.`);
+    }
     return {
       ok: remaining.length === 0,
       error: remaining.length ? `Could not confirm exits for: ${remaining.join(', ')}` : undefined,
@@ -735,6 +861,7 @@ class AutoPilotDaemon {
       let nowHhmm;
       let sessionDate;
       let candleMap;
+      let liveQuoteMap = {};
       if (execMode === 'replay_sim') {
         const curClock = this.state.sim_clock || '2026-10-19 09:30';
         [sessionDate] = curClock.split(' ');
@@ -781,6 +908,21 @@ class AutoPilotDaemon {
           this.state._holiday_calendar_warning = false;
         }
         candleMap = await this.fetchLiveUniverse();
+        liveQuoteMap = this.lastLiveQuotes || {};
+
+        let newestClosedBarEpoch = 0;
+        for (const candles of Object.values(candleMap)) {
+          const closedBar = candles.length >= 2 ? candles.at(-2) : candles.at(-1);
+          if (closedBar && Number(closedBar.time) > newestClosedBarEpoch) {
+            newestClosedBarEpoch = Number(closedBar.time);
+          }
+        }
+        const nowEpochSec = Math.floor(Date.now() / 1000);
+        if (!newestClosedBarEpoch || nowEpochSec - newestClosedBarEpoch > 600) {
+          entriesHalted = true;
+          const ageMins = newestClosedBarEpoch ? ((nowEpochSec - newestClosedBarEpoch) / 60).toFixed(1) : 'unavailable';
+          this.logEvent('CRITICAL', `Stale market data detected: newest closed bar is ${ageMins} minutes old (> 10m); new entries halted.`);
+        }
       }
 
       this.state.last_heartbeat_ist = `${nowHhmm} IST (${execMode})`;
@@ -788,48 +930,68 @@ class AutoPilotDaemon {
       // 1. Manage open positions
       let unrealizedSum = 0.0;
       const openPositions = dstate.open_positions || {};
-      for (const sym of Object.keys(openPositions)) {
+      const openSymbols = Object.keys(openPositions);
+      if (execMode !== 'replay_sim' && openSymbols.length > 0 && Object.keys(liveQuoteMap).length === 0) {
+        liveQuoteMap = await fetchFyersQuotes(openSymbols);
+      }
+
+      for (const sym of openSymbols) {
         const pos = openPositions[sym];
         const candles = candleMap[sym] || [];
         if (!candles.length) continue;
-        const bar = candles[candles.length - 1];
-        const ltp = Number(bar.close);
-        pos.last_price = ltp;
+        const lastBar = candles[candles.length - 1];
+        const evalBar = (execMode !== 'replay_sim' && candles.length >= 2)
+          ? candles.at(-2)
+          : lastBar;
+        const displayClose = Number(lastBar.close);
+        const separateLtp = Number(liveQuoteMap[sym]);
+        const stopCheckLtp = Number.isFinite(separateLtp) && separateLtp > 0 ? separateLtp : null;
+        pos.last_price = displayClose;
         const isLong = pos.side === 'LONG';
         const qty = parseInt(pos.qty, 10);
 
-        const grossMtm = (isLong ? ltp - pos.entry : pos.entry - ltp) * qty;
-        const estCh = computeZerodhaMisCharges(pos.side, pos.entry, ltp, qty).total;
+        const grossMtm = (isLong ? displayClose - pos.entry : pos.entry - displayClose) * qty;
+        const estCh = computeZerodhaMisCharges(pos.side, pos.entry, displayClose, qty).total;
         const netMtm = roundNum(grossMtm - estCh, 2);
         pos.unrealized_pnl_inr = netMtm;
 
-        if (execMode === 'kite_live' && getKiteHeaders() && pos.kite_sl_order_id && !String(pos.kite_sl_order_id).startsWith('SIM-')) {
+        const isLivePos = (pos.opened_in_mode || execMode) === 'kite_live';
+        if (isLivePos && getKiteHeaders() && pos.kite_sl_order_id && !String(pos.kite_sl_order_id).startsWith('SIM-')) {
           const slInfo = await kiteFetchOrderInfo(pos.kite_sl_order_id);
           if (slInfo && slInfo.status === 'COMPLETE') {
             const fillP = Number(slInfo.average_price || pos.current_stop);
-            await this.recordClosedPosition(sym, pos, fillP, 'KITE_EXCHANGE_SL_FILLED');
+            await this.recordClosedPosition(sym, pos, fillP, 'KITE_EXCHANGE_SL_FILLED', { fillSource: 'live_broker' });
             continue;
           }
         }
 
-        const hiCheck = Number(bar.high);
-        const loCheck = Number(bar.low);
+        if ((execMode === 'kite_live' || isLivePos) && pos.protection !== 'EXCHANGE') {
+          entriesHalted = true;
+          unrealizedSum += netMtm;
+          continue;
+        }
+
+        const hiCheck = Number(evalBar.high);
+        const loCheck = Number(evalBar.low);
         if (!Number.isFinite(hiCheck) || !Number.isFinite(loCheck)) {
           this.logEvent('CRITICAL', `${sym} has invalid live/replay bar high-low; position management skipped.`);
           unrealizedSum += netMtm;
           continue;
         }
 
-        if (isLong && loCheck <= pos.current_stop) {
-          await this.closePosition(sym, pos, pos.current_stop, pos.be_locked ? 'TRAILED_STOP' : 'STOP_LOSS');
-        } else if (!isLong && hiCheck >= pos.current_stop) {
-          await this.closePosition(sym, pos, pos.current_stop, pos.be_locked ? 'TRAILED_STOP' : 'STOP_LOSS');
-        } else if (isLong && hiCheck >= pos.target) {
-          await this.closePosition(sym, pos, pos.target, 'TARGET_HIT');
-        } else if (!isLong && loCheck <= pos.target) {
-          await this.closePosition(sym, pos, pos.target, 'TARGET_HIT');
+        const effectiveLoCheck = stopCheckLtp !== null ? Math.min(loCheck, stopCheckLtp) : loCheck;
+        const effectiveHiCheck = stopCheckLtp !== null ? Math.max(hiCheck, stopCheckLtp) : hiCheck;
+
+        if (isLong && effectiveLoCheck <= pos.current_stop) {
+          await this.closePosition(sym, pos, pos.current_stop, pos.be_locked ? 'TRAILED_STOP' : 'STOP_LOSS', evalBar);
+        } else if (!isLong && effectiveHiCheck >= pos.current_stop) {
+          await this.closePosition(sym, pos, pos.current_stop, pos.be_locked ? 'TRAILED_STOP' : 'STOP_LOSS', evalBar);
+        } else if (isLong && effectiveHiCheck >= pos.target) {
+          await this.closePosition(sym, pos, pos.target, 'TARGET_HIT', evalBar);
+        } else if (!isLong && effectiveLoCheck <= pos.target) {
+          await this.closePosition(sym, pos, pos.target, 'TARGET_HIT', evalBar);
         } else if (nowHhmm >= pos.flat_by) {
-          await this.closePosition(sym, pos, ltp, `AUTO_SQUAREOFF_${pos.flat_by}`);
+          await this.closePosition(sym, pos, displayClose, `AUTO_SQUAREOFF_${pos.flat_by}`, lastBar);
         } else {
           unrealizedSum += netMtm;
           await this.maybeUpgradeTrailingStop(sym, pos, hiCheck, loCheck, execMode);
@@ -849,7 +1011,8 @@ class AutoPilotDaemon {
         );
         for (const sym of Object.keys(openPositions)) {
           const pObj = openPositions[sym];
-          await this.closePosition(sym, pObj, Number(pObj.last_price || pObj.entry), 'DAILY_LOSS_KILL_SWITCH');
+          const lastBar = (candleMap[sym] || []).at(-1) || null;
+          await this.closePosition(sym, pObj, Number(pObj.last_price || pObj.entry), 'DAILY_LOSS_KILL_SWITCH', lastBar);
         }
         return this.getPublicState();
       }
@@ -1019,6 +1182,8 @@ class AutoPilotDaemon {
 
       const position = {
         ...sized,
+        opened_in_mode: 'kite_live',
+        protection: 'PENDING',
         qty,
         notional_inr: roundNum(fillPrice * qty, 2),
         entry: fillPrice,
@@ -1052,13 +1217,16 @@ class AutoPilotDaemon {
         await new Promise((resolve) => setTimeout(resolve, 200));
         const slInfo = await kiteFetchOrderInfo(kiteSlId);
         if (!slInfo || !['OPEN', 'TRIGGER PENDING'].includes(String(slInfo.status).toUpperCase())) {
+          position.protection = 'MISSING';
+          this.state.day_state.kill_switch_triggered = true;
           const cancel = await this.cancelOrderAndVerify(kiteSlId);
           if (cancel.status === 'COMPLETE') {
             await this.recordClosedPosition(
               sym,
               position,
               Number(cancel.orderInfo?.average_price || sized.stop),
-              'KITE_EXCHANGE_SL_FILLED'
+              'KITE_EXCHANGE_SL_FILLED',
+              { fillSource: 'live_broker' }
             );
             return;
           }
@@ -1085,12 +1253,16 @@ class AutoPilotDaemon {
         }
         position.kite_sl_order_id = kiteSlId;
         position.kite_sl_client_order_id = slRes.client_order_id;
+        position.protection = 'EXCHANGE';
+        this.save();
         this.logEvent(
           'TRADE',
           `ENTERED ${sized.side} ${qty} ${sym} @ ₹${fillPrice.toFixed(2)} [${sig.strategy}] with verified exchange stop.`
         );
         return;
       } else {
+        position.protection = 'MISSING';
+        this.state.day_state.kill_switch_triggered = true;
         this.logEvent('CRITICAL', `Exchange SL failed on ${sym} (${slRes.error}) — emergency flattening entry!`);
         const emergency = await this.flattenUnprotectedPosition(sym, position, sized.exit_transaction);
         if (!emergency.ok) {
@@ -1106,15 +1278,12 @@ class AutoPilotDaemon {
     } else {
       const tSz = sized.tick;
       fillPrice = roundToNseTick(sized.entry + (sized.side === 'LONG' ? tSz : -tSz));
-      if (execMode === 'kite_live') {
-        const ts = Date.now().toString().slice(-6);
-        kiteEntryId = `SIM-ENT-${ts}`;
-        kiteSlId = `SIM-SL-${ts}`;
-      }
     }
 
     this.state.day_state.open_positions[sym] = {
       ...sized,
+      opened_in_mode: execMode,
+      protection: 'EXCHANGE',
       entry: fillPrice,
       last_price: fillPrice,
       current_stop: sized.stop,
@@ -1135,6 +1304,8 @@ class AutoPilotDaemon {
   }
 
   async flattenUnprotectedPosition(sym, position, transactionType) {
+    position.protection = 'MISSING';
+    this.state.day_state.kill_switch_triggered = true;
     const flattenRes = await kitePlaceMisOrder({
       symbol: sym,
       transactionType,
@@ -1148,7 +1319,14 @@ class AutoPilotDaemon {
     if (!info || info.status !== 'COMPLETE' || Number(info.average_price || 0) <= 0) {
       return { ok: false, error: 'Emergency flatten fill could not be confirmed.' };
     }
-    await this.recordClosedPosition(sym, position, Number(info.average_price), 'EMERGENCY_UNPROTECTED_ENTRY');
+    position.protection = 'MISSING';
+    await this.recordClosedPosition(
+      sym,
+      position,
+      Number(info.average_price),
+      'EMERGENCY_UNPROTECTED_ENTRY',
+      { fillSource: 'live_broker' }
+    );
     return { ok: true };
   }
 
@@ -1189,7 +1367,7 @@ class AutoPilotDaemon {
 
     if (newStop !== null && newStop !== pos.current_stop) {
       const oldStop = pos.current_stop;
-      if (execMode === 'kite_live' && getKiteHeaders() && pos.kite_sl_order_id && !String(pos.kite_sl_order_id).startsWith('SIM-')) {
+      if ((pos.opened_in_mode || execMode) === 'kite_live' && getKiteHeaders() && pos.kite_sl_order_id && !String(pos.kite_sl_order_id).startsWith('SIM-')) {
         const buf = Math.max(pos.tick * 3, newStop * 0.004);
         const lim = roundToNseTick(isLong ? newStop - buf : newStop + buf, isLong ? 'down' : 'up');
         const modified = await kiteModifySlOrder(pos.kite_sl_order_id, pos.qty, newStop, lim);
@@ -1212,19 +1390,37 @@ class AutoPilotDaemon {
     return cancelKiteOrderAndVerify(orderId);
   }
 
-  async closePosition(sym, pos, refExitPrice, reason) {
-    const execMode = this.state.execution_mode;
+  async closePosition(sym, pos, refExitPrice, reason, triggeringBar = null) {
+    const openedInMode = pos.opened_in_mode || 'live_paper';
     let exitFill = refExitPrice;
 
-    if (execMode === 'kite_live' && getKiteHeaders()) {
+    if (openedInMode === 'kite_live') {
+      if (!getKiteHeaders()) {
+        this.state.day_state.kill_switch_triggered = true;
+        this.state.reconciliation = {
+          ok: false,
+          differences: {
+            ...this.state.reconciliation?.differences,
+            [sym]: 'Cannot exit kite_live position: Kite session/headers missing',
+          },
+          checked_at: new Date().toISOString(),
+        };
+        this.logEvent(
+          'CRITICAL',
+          `Cannot close live position ${sym} (${reason}): Kite credentials/session unavailable. Kill-switch engaged and reconciliation marked dirty; position remains open.`
+        );
+        return;
+      }
+
       if (pos.kite_sl_order_id && !String(pos.kite_sl_order_id).startsWith('SIM-')) {
         const cancel = await this.cancelOrderAndVerify(pos.kite_sl_order_id);
         if (!cancel.ok) {
           if (cancel.status === 'COMPLETE') {
             const fill = Number(cancel.orderInfo?.average_price || pos.current_stop);
-            await this.recordClosedPosition(sym, pos, fill, 'KITE_EXCHANGE_SL_FILLED');
+            await this.recordClosedPosition(sym, pos, fill, 'KITE_EXCHANGE_SL_FILLED', { fillSource: 'live_broker' });
             return;
           }
+          pos.protection = 'MISSING';
           this.state.reconciliation = {
             ok: false,
             differences: { [sym]: `Protective stop cancellation unverified (${cancel.status})` },
@@ -1266,15 +1462,38 @@ class AutoPilotDaemon {
         return;
       }
       exitFill = Number(info.average_price);
-    } else if (reason !== 'TARGET_HIT') {
-      const tSz = pos.tick;
-      exitFill = roundToNseTick(pos.side === 'LONG' ? refExitPrice - tSz : refExitPrice + tSz);
+      await this.recordClosedPosition(sym, pos, exitFill, reason, { fillSource: 'live_broker' });
+      return;
     }
 
-    await this.recordClosedPosition(sym, pos, exitFill, reason);
+    const tSz = Number(pos.tick || 0.05);
+    const isLong = pos.side === 'LONG';
+    const barOpen = Number(triggeringBar?.open);
+    const hasBarOpen = Number.isFinite(barOpen) && barOpen > 0;
+
+    if (reason === 'STOP_LOSS' || reason === 'TRAILED_STOP') {
+      const stopLevel = Number(pos.current_stop ?? refExitPrice);
+      const baseStopFill = hasBarOpen
+        ? (isLong ? Math.min(stopLevel, barOpen) : Math.max(stopLevel, barOpen))
+        : stopLevel;
+      exitFill = roundToNseTick(
+        isLong ? baseStopFill - tSz : baseStopFill + tSz,
+        isLong ? 'down' : 'up'
+      );
+    } else {
+      exitFill = roundToNseTick(
+        isLong ? refExitPrice - tSz : refExitPrice + tSz,
+        isLong ? 'down' : 'up'
+      );
+    }
+
+    await this.recordClosedPosition(sym, pos, exitFill, reason, { fillSource: 'paper' });
   }
 
-  async recordClosedPosition(sym, pos, exitFill, reason) {
+  async recordClosedPosition(sym, pos, exitFill, reason, { fillSource = null } = {}) {
+    if (pos?.opened_in_mode === 'kite_live' && fillSource === 'paper') {
+      throw new Error(`Refusing to record simulated paper exit fill for kite_live position ${sym}.`);
+    }
     const isLong = pos.side === 'LONG';
     const qty = parseInt(pos.qty, 10);
     const grossPnl = (isLong ? exitFill - pos.entry : pos.entry - exitFill) * qty;
@@ -1315,6 +1534,7 @@ class AutoPilotDaemon {
       charges_inr: ch.total,
       net_pnl_inr: netPnl,
       reason,
+      opened_in_mode: pos.opened_in_mode || this.state.execution_mode,
     };
     appendClosedTrade({
       tradeDate,
@@ -1350,7 +1570,7 @@ class AutoPilotDaemon {
   async fetchLiveUniverse() {
     const watch = [...new Set(this.state.watchlist || LIQUID_UNIVERSE)];
     this.checkWatchlistLength(watch);
-    await fetchFyersQuotes(watch);
+    this.lastLiveQuotes = await fetchFyersQuotes(watch);
     const results = await Promise.allSettled(
       watch.map(async (s) => {
         const doc = await getUnifiedCandles(s, '5m', 'live');
@@ -1411,3 +1631,7 @@ class AutoPilotDaemon {
 }
 
 export const autopilotDaemon = new AutoPilotDaemon();
+
+export async function repairProtection(daemon = autopilotDaemon) {
+  return daemon.repairProtection();
+}

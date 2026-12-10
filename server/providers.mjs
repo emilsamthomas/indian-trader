@@ -351,6 +351,7 @@ export function getKiteHeaders() {
 
 export async function placeKiteOrderLive(orderTicket, orderTransport = brokerOrderFetch) {
   const clientOrderId = crypto.randomUUID();
+  const orderTag = `ce_${crypto.createHash('sha256').update(clientOrderId).digest('hex').slice(0, 17)}`;
   const strategyId = String(getIntegrations(false).compliance?.strategy_id || '').trim();
   const recordAttempt = (status, details = {}) =>
     appendOrderAttempt({
@@ -363,7 +364,7 @@ export async function placeKiteOrderLive(orderTicket, orderTransport = brokerOrd
         quantity: Number(orderTicket.quantity),
         order_type: orderTicket.order_type || 'MARKET',
         strategy_id: strategyId,
-        tag: strategyId,
+        tag: orderTag,
         ...details,
       },
     });
@@ -409,7 +410,7 @@ export async function placeKiteOrderLive(orderTicket, orderTransport = brokerOrd
   if (orderTicket.trigger_price !== undefined && orderTicket.trigger_price !== null) {
     form.set('trigger_price', String(orderTicket.trigger_price));
   }
-  form.set('tag', strategyId);
+  form.set('tag', orderTag);
 
   recordAttempt('PERSISTED', { variety });
   try {
@@ -427,6 +428,7 @@ export async function placeKiteOrderLive(orderTicket, orderTransport = brokerOrd
         ok: true,
         order_id: body.data?.order_id,
         client_order_id: clientOrderId,
+        tag: orderTag,
         via_static_ip: resp.via_static_ip,
         egress_ipv6: resp.egress_ipv6,
         raw: body,
@@ -437,6 +439,7 @@ export async function placeKiteOrderLive(orderTicket, orderTransport = brokerOrd
     return {
       ok: false,
       client_order_id: clientOrderId,
+      tag: orderTag,
       error,
       error_type: body.error_type,
       via_static_ip: resp.via_static_ip,
@@ -456,11 +459,7 @@ export async function placeKiteOrderLive(orderTicket, orderTransport = brokerOrd
       }
       const matchingOrders = (body.data || []).filter((order) => {
         const orderAgeMs = Date.now() - Date.parse(order.order_timestamp || '');
-        return order.tag === strategyId &&
-          String(order.tradingsymbol).toUpperCase() === String(orderTicket.tradingsymbol).toUpperCase() &&
-          String(order.transaction_type).toUpperCase() === String(orderTicket.transaction_type).toUpperCase() &&
-          Number(order.quantity) === Number(orderTicket.quantity) &&
-          String(order.order_type).toUpperCase() === String(orderTicket.order_type || 'MARKET').toUpperCase() &&
+        return order.tag === orderTag &&
           orderAgeMs >= 0 &&
           orderAgeMs < 120000;
       });
@@ -471,6 +470,7 @@ export async function placeKiteOrderLive(orderTicket, orderTransport = brokerOrd
           ok: true,
           order_id: found.order_id,
           client_order_id: clientOrderId,
+          tag: orderTag,
           recovered: true,
           via_static_ip: true,
         };
@@ -484,6 +484,7 @@ export async function placeKiteOrderLive(orderTicket, orderTransport = brokerOrd
     return {
       ok: false,
       client_order_id: clientOrderId,
+      tag: orderTag,
       ambiguous: true,
       error: `Order outcome unknown; do not retry automatically. ${err.message}`,
     };

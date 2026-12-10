@@ -47,7 +47,8 @@ test('adopts an accepted order after the POST transport times out without postin
       assert.match(attempts.at(-1)?.client_order_id || '', /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
 
       const form = options.body;
-      assert.equal(form.get('tag'), 'strategy-test');
+      assert.match(form.get('tag') || '', /^ce_[0-9a-f]{17}$/);
+      assert.equal((form.get('tag') || '').length, 20);
       acceptedOrder = {
         order_id: 'accepted-order-1',
         tag: form.get('tag'),

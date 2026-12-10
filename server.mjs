@@ -3,6 +3,7 @@
  * Listens on 0.0.0.0:3000 for AI Studio compatibility.
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -50,6 +51,13 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '0.0.0.0';
 
+const bootHasAppPassword = Boolean(String(process.env.APP_PASSWORD || '').trim());
+if (process.env.NODE_ENV === 'production' && !bootHasAppPassword) {
+  console.error(
+    '[SECURITY] CRITICAL: APP_PASSWORD is unset when NODE_ENV === "production". Server is starting in fail-closed mode (all protected /api routes will return 401).'
+  );
+}
+
 function escapeHtml(str) {
   return String(str ?? '')
     .replace(/&/g, '&amp;')
@@ -59,8 +67,57 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
+function safeComparePassword(candidate, expected) {
+  if (typeof candidate !== 'string' || typeof expected !== 'string' || !expected) return false;
+  const candidateBuf = Buffer.from(candidate, 'utf8');
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  if (candidateBuf.length !== expectedBuf.length) return false;
+  return crypto.timingSafeEqual(candidateBuf, expectedBuf);
+}
+
+function extractAuthCandidate(authHeader) {
+  const raw = String(authHeader || '').trim();
+  if (!raw) return null;
+  if (/^Bearer\s+/i.test(raw)) {
+    return raw.replace(/^Bearer\s+/i, '').trim();
+  }
+  if (/^Basic\s+/i.test(raw)) {
+    const b64 = raw.replace(/^Basic\s+/i, '').trim();
+    try {
+      const decoded = Buffer.from(b64, 'base64').toString('utf8');
+      const colonIdx = decoded.indexOf(':');
+      return colonIdx >= 0 ? decoded.slice(colonIdx + 1) : decoded;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function createApiAuthMiddleware(getPassword = () => process.env.APP_PASSWORD) {
+  const exemptPaths = new Set([
+    '/api/health',
+    '/api/auth/kite/callback',
+    '/api/auth/fyers/callback',
+  ]);
+  return (req, res, next) => {
+    const reqPath = req.path || req.url.split('?')[0];
+    if (!reqPath.startsWith('/api')) return next();
+    if (exemptPaths.has(reqPath)) return next();
+
+    const expectedPassword = String(getPassword() || '');
+    const candidate = extractAuthCandidate(req.headers?.authorization);
+    if (!expectedPassword || candidate === null || !safeComparePassword(candidate, expectedPassword)) {
+      res.setHeader('WWW-Authenticate', 'Basic realm="Thanvish Quant Terminal", Bearer');
+      return res.status(401).json({ ok: false, error: 'Authentication required.' });
+    }
+    return next();
+  };
+}
+
 const app = express();
 app.use(express.json({ limit: '2mb' }));
+app.use(createApiAuthMiddleware());
 
 // Warm offline replay bundle at startup
 loadOfflineBundle();
@@ -540,8 +597,16 @@ async function attachFrontend() {
   }
 }
 
-await attachFrontend();
+export { app };
 
-app.listen(PORT, HOST, () => {
-  console.log(`Thanvish NSE Quant Terminal listening on http://${HOST}:${PORT}`);
-});
+const isMainModule =
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isMainModule) {
+  await attachFrontend();
+
+  app.listen(PORT, HOST, () => {
+    console.log(`Thanvish NSE Quant Terminal listening on http://${HOST}:${PORT}`);
+  });
+}

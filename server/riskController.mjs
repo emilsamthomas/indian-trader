@@ -264,6 +264,23 @@ export function sizeAndValidateSignal({
     return { approved: false, reasons: reasonsBlocked };
   }
 
+  const allowed = (capital * Number(prof.risk_per_trade_pct)) / 100.0;
+  let actual_risk_inr = roundNum(qty * grossRiskPs, 2);
+  while (qty > 0 && actual_risk_inr > allowed * 1.10) {
+    qty -= 1;
+    actual_risk_inr = roundNum(qty * grossRiskPs, 2);
+  }
+  if (qty <= 0) {
+    return {
+      approved: false,
+      reason: 'rounded size breaches risk cap',
+      reasons: [...reasonsBlocked, 'rounded size breaches risk cap'],
+    };
+  }
+  const risk_drift_pct = allowed > 0
+    ? roundNum(((actual_risk_inr - allowed) / allowed) * 100.0, 2)
+    : 0.0;
+
   const chStop = computeZerodhaMisCharges(direction, entry, stop, qty);
   const chTarget = computeZerodhaMisCharges(direction, entry, target, qty);
 
@@ -343,6 +360,8 @@ export function sizeAndValidateSignal({
     margin_used_inr: marginUsedInr,
     gross_risk_ps: roundNum(grossRiskPs, 2),
     gross_reward_ps: roundNum(grossRewardPs, 2),
+    actual_risk_inr,
+    risk_drift_pct,
     charges_inr: chTarget.total,
     charges_detail: chTarget,
     net_max_loss_inr: netMaxLossInr,

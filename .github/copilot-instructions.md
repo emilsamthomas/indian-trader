@@ -2,7 +2,7 @@
 
 ## Architecture
 - Node 22+, ES modules, Express. Backend in server/, frontend in frontend/.
-- `vendor/india-day-trader-skill` is Python reference material. Do not import it.
+- `docs/reference/vendor/india-day-trader-skill` is Python reference material. Do not import it.
 
 ## Editing
 - Prefer NEW files over edits to existing ones.

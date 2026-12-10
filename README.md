@@ -8,7 +8,7 @@ A low-latency Indian stock market (NSE/BSE) intraday research, screening, fixed-
    - **Phase 3 — Anti-FOMO Fixed-Percentage Chart Scaling:** TradingView Lightweight Charts v5 with locked **10% (NIFTY 50)**, **20% (Standard NSE EQ)**, and **30% (High-Beta/F&O)** vertical Y-scales around `Prev Close`, plus on-chart **VWAP**, **ORH/ORL**, **Entry / Stop / Target**, and **Live Open Position P&L** lines.
    - **Phase 4 — Real-Time AI Trade Validator:** Instant quantitative + **Smart Money Concepts (SMC)** evaluation (BOS, CHoCH, unmitigated FVGs, Order Blocks, RSI-14, ATR-14, and **Choppiness Index CHOP-14**) with **Gemini (`gemini-2.5-flash`)** synthesis and zero-key deterministic fallback.
 
-2. **`india-day-trader-skill` Core NSE Engine** (`vendor/india-day-trader-skill`):
+2. **`india-day-trader-skill` Core NSE Engine** (`docs/reference/vendor/india-day-trader-skill`):
    - **India Microstructure:** NSE tick-size rounding (`₹0.01`–`₹5`), circuit bands (`sec_list.csv`), Trade-to-Trade (`BE`/`BZ`) blocks, NSE holiday calendar, and **Closing Auction Session (CAS)** rules (`15:15` close / `15:12` Zerodha MIS square-off for F&O stocks).
    - **Time Machine (`india-timemachine`):** 5,000+ Monte Carlo session path replays + 60-session historical backtest **net of Zerodha brokerage, STT, exchange fees, SEBI turnover fees, stamp duty, and GST**.
    - **Rupee Sizer & Risk Gate (`india-budget` + `india-risk` + `india-broker`):** Exact share sizing to rupee risk cap, `PASS`/`BLOCK` pre-trade gatekeeper, paper-first execution, and live Zerodha Kite routing.

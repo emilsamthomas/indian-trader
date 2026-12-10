@@ -43,7 +43,6 @@ export function StrategyAcceptancePanel({
   const [actionError, setActionError] = useState<string | null>(null);
   const [ruleLabOpen, setRuleLabOpen] = useState(false);
   const [rulePrompt, setRulePrompt] = useState('RS_LEADER_EOD, risk 1%, max charges 15%');
-  const [zeroBrokerage, setZeroBrokerage] = useState(false);
   const [tuneResult, setTuneResult] = useState<BacktestTuneResponse | null>(null);
 
   const historyQuery = useQuery({
@@ -100,7 +99,6 @@ export function StrategyAcceptancePanel({
           dataset,
           rule_prompt: rulePrompt,
           capital_inr: Number.isFinite(cap) && cap >= 5000 ? cap : capitalInr,
-          zero_brokerage: zeroBrokerage,
         },
         demoMode
       );
@@ -268,15 +266,6 @@ export function StrategyAcceptancePanel({
               placeholder='e.g. "RS_LEADER_EOD, min RR 1.8, max charges 15%, risk 1%"'
               className="flex-1 min-w-[220px] px-2.5 py-1 text-xs bg-[#070a10] border border-[#243044] rounded text-[#e8eef7] placeholder:text-[#4b5b73] focus:outline-none focus:border-violet-400"
             />
-            <label className="inline-flex items-center gap-1.5 text-[11px] text-[#cbd5e1] cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={zeroBrokerage}
-                onChange={(e) => setZeroBrokerage(e.target.checked)}
-                className="accent-violet-400"
-              />
-              <span>Zero-Brok (STT only)</span>
-            </label>
             <button
               type="button"
               disabled={tuneMutation.isPending}

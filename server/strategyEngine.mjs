@@ -592,7 +592,6 @@ export function runWalkforwardBacktest({
   enabledStrategies = null,
   compact = false,
   costMultiplier = 1,
-  zeroBrokerage = false,
   entryBarSelector = null,
 }) {
   const prof = mergeRiskProfile(riskProfile);
@@ -737,10 +736,7 @@ export function runWalkforwardBacktest({
           const qty = pos.qty;
           const grossPnl = (isLong ? exitPrice - pos.entry : pos.entry - exitPrice) * qty;
           const ch = computeZerodhaMisCharges(pos.side, pos.entry, exitPrice, qty, normalizedCostMultiplier);
-          const effectiveCharges = zeroBrokerage
-            ? roundNum(Math.max(0, ch.total - ch.brokerage * 1.18), 2)
-            : ch.total;
-          const netPnl = roundNum(grossPnl - effectiveCharges, 2);
+          const netPnl = roundNum(grossPnl - ch.total, 2);
           const netR = roundNum(netPnl / Math.max(pos.net_max_loss_inr, 1.0), 2);
 
           equity = roundNum(equity + netPnl, 2);
@@ -767,7 +763,7 @@ export function runWalkforwardBacktest({
             entry: pos.entry,
             exit: exitPrice,
             gross_pnl_inr: roundNum(grossPnl, 2),
-            charges_inr: effectiveCharges,
+            charges_inr: ch.total,
             net_pnl_inr: netPnl,
             net_r: netR,
             reason: exitReason,

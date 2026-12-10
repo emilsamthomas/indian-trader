@@ -571,7 +571,6 @@ export interface BacktestTunePayload {
   min_net_rr?: number;
   max_charge_to_risk_pct?: number;
   enabled_strategies?: string[];
-  zero_brokerage?: boolean;
   trials?: number;
 }
 

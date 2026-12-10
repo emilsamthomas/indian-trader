@@ -701,7 +701,6 @@ function parseRulePrompt(promptText = '') {
   if (/\bsqueeze\b|\bclimax\b/i.test(text)) strategies.push('SQUEEZE_CLIMAX');
   if (/\brs[_\s-]?leader\b|\beod\b|\bleader\b/i.test(text)) strategies.push('RS_LEADER_EOD');
   if (strategies.length) parsed.enabled_strategies = strategies;
-  if (/zero[\s-]?brok|0[\s-]?brok|stt[\s-]?only/i.test(text)) parsed.zero_brokerage = true;
 
   return parsed;
 }
@@ -801,14 +800,11 @@ app.post('/api/backtest/tune', async (req, res) => {
             ? autopilotDaemon.state.enabled_strategies
             : ALL_STRATEGIES;
 
-    const zeroBrokerage = Boolean(b.zero_brokerage ?? nlParsed.zero_brokerage ?? false);
-
     const baseline = runWalkforwardBacktest({
       symbolCandles,
       riskProfile,
       enabledStrategies: enabledForRun,
       costMultiplier: 1.0,
-      zeroBrokerage,
       compact: true,
     });
 
@@ -817,7 +813,6 @@ app.post('/api/backtest/tune', async (req, res) => {
       riskProfile,
       enabledStrategies: enabledForRun,
       costMultiplier: 2.0,
-      zeroBrokerage,
       compact: true,
     });
 

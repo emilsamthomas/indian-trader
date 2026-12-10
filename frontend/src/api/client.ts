@@ -49,31 +49,10 @@ export class ApiError extends Error {
   }
 }
 
-export function getStoredAppPassword(): string {
-  try {
-    const fromStorage = typeof window !== 'undefined' ? window.localStorage.getItem('thanvish_app_password') : null;
-    if (fromStorage && fromStorage.trim()) return fromStorage.trim();
-  } catch {
-    // ignore storage errors
-  }
-  return ((import.meta.env.VITE_APP_PASSWORD as string | undefined) || '').trim();
-}
-
-export function buildAuthHeaders(): Record<string, string> {
-  const token = getStoredAppPassword();
-  return token ? { Authorization: `Bearer ${token}` } : {};
-}
-
 export function isBackendUnreachableError(err: unknown): boolean {
   if (!err) return false;
   if (err instanceof ApiError) {
-    return (
-      err.unreachable ||
-      err.status === 0 ||
-      err.status === 401 ||
-      err.status === 502 ||
-      err.status === 504
-    );
+    return err.unreachable || err.status === 0 || err.status === 502 || err.status === 504;
   }
   if (err instanceof TypeError) return true;
   if (err instanceof Error) {
@@ -90,7 +69,6 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
       ...init,
       headers: {
         'Content-Type': 'application/json',
-        ...buildAuthHeaders(),
         ...(init?.headers || {}),
       },
     });

@@ -184,52 +184,8 @@ test('Prompt 5: gap-honest paper fills apply worse-of stop/open plus 1 tick and 
   assert.equal(autopilotDaemon.state.closed_trades[0].exit, 1719.9);
 });
 
-test('Prompt 6 & 7: API auth middleware verifies Bearer/Basic with timingSafeEqual and order tag is 20 chars', () => {
+test('Prompt 7: order tag is 20 chars', () => {
   const tag = buildKiteOrderTag('550e8400-e29b-41d4-a716-446655440000');
   assert.equal(tag.length, 20);
   assert.match(tag, /^ce_[0-9a-f]{17}$/);
-
-  const mw = createApiAuthMiddleware(() => 'secret-pass-123');
-
-  const callMw = (pathStr, authHeader) => {
-    let statusCode = 200;
-    let headers = {};
-    let nextCalled = false;
-    const req = {
-      path: pathStr,
-      url: pathStr,
-      headers: authHeader ? { authorization: authHeader } : {},
-    };
-    const res = {
-      setHeader(k, v) {
-        headers[k] = v;
-      },
-      status(code) {
-        statusCode = code;
-        return this;
-      },
-      json() {
-        return this;
-      },
-    };
-    mw(req, res, () => {
-      nextCalled = true;
-    });
-    return { statusCode, headers, nextCalled };
-  };
-
-  assert.equal(callMw('/api/health', null).nextCalled, true);
-  assert.equal(callMw('/api/auth/kite/callback', null).nextCalled, true);
-  assert.equal(callMw('/api/auth/fyers/callback', null).nextCalled, true);
-
-  const unauth = callMw('/api/state', null);
-  assert.equal(unauth.nextCalled, false);
-  assert.equal(unauth.statusCode, 401);
-  assert.ok(unauth.headers['WWW-Authenticate']);
-
-  assert.equal(callMw('/api/state', 'Bearer wrong').statusCode, 401);
-  assert.equal(callMw('/api/state', 'Bearer secret-pass-123').nextCalled, true);
-
-  const basicValid = Buffer.from('operator:secret-pass-123', 'utf8').toString('base64');
-  assert.equal(callMw('/api/settings', `Basic ${basicValid}`).nextCalled, true);
 });

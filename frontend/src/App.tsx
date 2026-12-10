@@ -66,10 +66,10 @@ export default function App() {
     null
   );
 
-  // Reachability probe against real backend so unreachable or unauthenticated VITE_API_BASE triggers seamless Demo Mode fallback
+  // Reachability probe against real backend so unreachable VITE_API_BASE triggers seamless Demo Mode fallback
   const liveProbeQuery = useQuery({
-    queryKey: ['live-state-probe'],
-    queryFn: () => quantApi.getState(false),
+    queryKey: ['live-health-probe'],
+    queryFn: () => quantApi.getHealth(false),
     enabled: manualDemoMode !== true,
     retry: 1,
     refetchInterval: isVisible ? 30000 : false,

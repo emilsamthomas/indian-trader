@@ -884,7 +884,8 @@ export function runCncMonthlyMomentumBacktest({
   const isYears = splitIdx / 252;
   const oosYears = (activeDates.length - splitIdx) / 252;
 
-  // Compute current top-K portfolio for today
+  // Compute current top-K portfolio for today with honest integer-share budget accounting
+  const slotBudgetInr = roundNum(capitalInr / Math.max(1, topK), 2);
   const latestRanked = [];
   for (const [sym, series] of Object.entries(seriesBySym)) {
     const idx = series.length - 1;
@@ -892,18 +893,27 @@ export function runCncMonthlyMomentumBacktest({
     const cur = series[idx];
     if (cur.bar.close <= cur.sma200) continue;
 
+    const ltp = roundNum(cur.bar.close, 2);
+    const qty = Math.floor(slotBudgetInr / ltp);
+    const posVal = roundNum(qty * ltp, 2);
+    const slotDriftPct = slotBudgetInr > 0 ? roundNum(((posVal - slotBudgetInr) / slotBudgetInr) * 100, 1) : 0;
+
     if (rankingMode === 'residual_12_1') {
       const res = computeResidualMomentumScore(series, idx, mktRet, dateToGlobalIdx, lookbackDays, 21);
       if (!res || res.score <= 0) continue;
       latestRanked.push({
         symbol: sym,
-        ltp: roundNum(cur.bar.close, 2),
+        ltp,
         sma200: roundNum(cur.sma200, 2),
         ret_6m_pct: res.ret_pct,
         beta: res.beta,
         residual_alpha_pct: res.residual_alpha_pct,
         score: roundNum(res.score, 2),
-        suggested_qty: Math.max(1, Math.floor((capitalInr / topK) / cur.bar.close)),
+        suggested_qty: qty,
+        affordable: qty >= 1,
+        slot_budget_inr: slotBudgetInr,
+        position_value_inr: posVal,
+        slot_drift_pct: slotDriftPct,
       });
     } else {
       const past = series[idx - lookbackDays];
@@ -920,17 +930,25 @@ export function runCncMonthlyMomentumBacktest({
       const vol = Math.sqrt(sumSq / Math.max(1, cnt)) || 0.015;
       latestRanked.push({
         symbol: sym,
-        ltp: roundNum(cur.bar.close, 2),
+        ltp,
         sma200: roundNum(cur.sma200, 2),
         ret_6m_pct: roundNum(retLb * 100, 1),
         score: roundNum(retLb / vol, 2),
-        suggested_qty: Math.max(1, Math.floor((capitalInr / topK) / cur.bar.close)),
+        suggested_qty: qty,
+        affordable: qty >= 1,
+        slot_budget_inr: slotBudgetInr,
+        position_value_inr: posVal,
+        slot_drift_pct: slotDriftPct,
       });
     }
   }
   latestRanked.sort((a, b) => b.score - a.score);
 
-  const overallSummary = summarizeTrades(closedTrades, capitalInr, totalYears, 3);
+  const overallSummary = {
+    ...summarizeTrades(closedTrades, capitalInr, totalYears, 3),
+    max_drawdown_pct: roundNum(maxDdPct, 2),
+    closed_trade_drawdown_pct: summarizeTrades(closedTrades, capitalInr, totalYears, 3).max_drawdown_pct,
+  };
   const stcgTaxablePnl = closedTrades
     .filter((t) => t.hold_days < 252)
     .reduce((acc, t) => acc + t.net_pnl_inr, 0);
@@ -942,12 +960,21 @@ export function runCncMonthlyMomentumBacktest({
     2
   );
 
+  const selectedPicks =
+    !useMarket200DmaCashGate || benchmark.current_above_200dma ? latestRanked.slice(0, topK) : [];
+  const totalDeployedInr = roundNum(
+    selectedPicks.reduce((acc, p) => acc + (p.position_value_inr || 0), 0),
+    2
+  );
+
   return {
     ok: true,
     strategy: stratLabel,
     ranking_mode: rankingMode,
     market_200dma_cash_gate: useMarket200DmaCashGate,
     cash_days_pct: roundNum((cashDays / Math.max(activeDates.length, 1)) * 100, 1),
+    survivorship_note:
+      'Backtest uses current 49 NIFTY 50 constituents (survivor-biased; EW benchmark inherits the same bias).',
     symbols_count: Object.keys(seriesBySym).length,
     sessions_tested: activeDates.length,
     date_range: `${activeDates[0]} → ${activeDates[activeDates.length - 1]}`,
@@ -966,10 +993,16 @@ export function runCncMonthlyMomentumBacktest({
       alpha_vs_benchmark_cagr_pct: roundNum(postTaxCagrPct - benchmark.cagr_pct, 2),
     },
     benchmark_nifty50_ew: benchmark,
+    live_allocation_summary: {
+      capital_inr: capitalInr,
+      slot_budget_inr: slotBudgetInr,
+      total_deployed_inr: totalDeployedInr,
+      deployed_pct: capitalInr > 0 ? roundNum((totalDeployedInr / capitalInr) * 100, 1) : 0,
+      unaffordable_count: selectedPicks.filter((p) => !p.affordable).length,
+    },
     in_sample: summarizeTrades(isTrades, capitalInr, isYears, 3),
     out_of_sample: summarizeTrades(oosTrades, capitalInr, oosYears, 3),
-    current_top_picks:
-      !useMarket200DmaCashGate || benchmark.current_above_200dma ? latestRanked.slice(0, topK) : [],
+    current_top_picks: selectedPicks,
     recent_trades: closedTrades.slice(-10).reverse(),
   };
 }

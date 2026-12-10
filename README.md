@@ -49,3 +49,9 @@ Provide the operator-maintained NSE holiday calendar at `trader-in/holidays.json
 Deployment templates are in `deploy/`. Run the app as the `indian-trader` service user on loopback, use nginx TLS termination, and configure Basic Auth for `/api/autopilot/*`. Keep `/etc/indian-trader/env` root-owned with mode `0600`; never commit live credentials. Install the `sqlite3` CLI for the backup service; it uses SQLite's online backup command and prunes backups older than 14 days under the service-owned state directory. Update the example host name and TLS certificate paths in the nginx template before enabling it.
 
 Run checks with `npm test`, `npm run lint`, and `npm run build`.
+
+## Backtest Disclosures (Survivorship Bias, Real Costs & Sizing)
+
+- **Survivorship Bias**: Local multi-year `5m` and `1d` Fyers archives (`trader-in/history/`) are built from **current** NIFTY 50 constituents (`49` symbols). Historical backtests and the equal-weight NIFTY 50 buy-and-hold benchmark both inherit this survivorship bias and do not include delisted or rotated-out index members.
+- **Real-World Zerodha Charges & Tax**: All MIS intraday backtests enforce real Zerodha MIS brokerage (`min(₹20, 0.03%)` per leg) plus NSE statutory levies (sell STT `0.025%`, exchange `0.00297%`, SEBI `0.0001%`, buy stamp `0.003%`, `18%` GST). All CNC delivery backtests enforce real Zerodha CNC charges (`₹0` brokerage, `0.1%` buy + `0.1%` sell STT, exchange/SEBI/stamp/GST, `₹15.34` CDSL DP sell fee) and report post-tax returns net of `20%` STCG on short-term realized gains.
+- **Integer-Share Sizing & Drawdown**: CNC portfolio backtests report daily mark-to-market `max_drawdown_pct` (not closed-trade-only drawdown), and live picks log exact slot budget drift (`slot_budget_inr`, `position_value_inr`, `deployed_pct`, and `affordable`) without silently forcing unaffordable single-share allocations.

@@ -289,15 +289,18 @@ async function kitePlaceMisOrder({
     recordAttempt('OUTCOME_UNKNOWN', { error: err.message });
     try {
       const orders = await kiteFetchOpenOrders();
-      const found = orders.find((order) =>
-        order.tag === strategyId &&
-        String(order.tradingsymbol).toUpperCase() === symbol.toUpperCase() &&
-        String(order.transaction_type).toUpperCase() === transactionType.toUpperCase() &&
-        Number(order.quantity) === Number(qty) &&
-        String(order.order_type).toUpperCase() === orderType.toUpperCase() &&
-        Date.now() - Date.parse(order.order_timestamp || '') < 120000
-      );
-      if (found) {
+      const matchingOrders = orders.filter((order) => {
+        const orderAgeMs = Date.now() - Date.parse(order.order_timestamp || '');
+        return order.tag === strategyId &&
+          String(order.tradingsymbol).toUpperCase() === symbol.toUpperCase() &&
+          String(order.transaction_type).toUpperCase() === transactionType.toUpperCase() &&
+          Number(order.quantity) === Number(qty) &&
+          String(order.order_type).toUpperCase() === orderType.toUpperCase() &&
+          orderAgeMs >= 0 &&
+          orderAgeMs < 120000;
+      });
+      if (matchingOrders.length === 1) {
+        const [found] = matchingOrders;
         recordAttempt('RECOVERED', { broker_order_id: found.order_id });
         return {
           ok: true,
@@ -306,6 +309,9 @@ async function kitePlaceMisOrder({
           recovered: true,
           via_static_ip: true,
         };
+      }
+      if (matchingOrders.length > 1) {
+        recordAttempt('LOOKUP_AMBIGUOUS', { matching_order_ids: matchingOrders.map(({ order_id }) => order_id) });
       }
     } catch (lookupError) {
       recordAttempt('LOOKUP_FAILED', { error: lookupError.message });

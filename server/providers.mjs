@@ -349,7 +349,8 @@ export function getKiteHeaders() {
   };
 }
 
-export async function placeKiteOrderLive(orderTicket, clientOrderId = crypto.randomUUID()) {
+export async function placeKiteOrderLive(orderTicket, orderTransport = brokerOrderFetch) {
+  const clientOrderId = crypto.randomUUID();
   const strategyId = String(getIntegrations(false).compliance?.strategy_id || '').trim();
   const recordAttempt = (status, details = {}) =>
     appendOrderAttempt({
@@ -362,6 +363,7 @@ export async function placeKiteOrderLive(orderTicket, clientOrderId = crypto.ran
         quantity: Number(orderTicket.quantity),
         order_type: orderTicket.order_type || 'MARKET',
         strategy_id: strategyId,
+        tag: strategyId,
         ...details,
       },
     });
@@ -411,7 +413,7 @@ export async function placeKiteOrderLive(orderTicket, clientOrderId = crypto.ran
 
   recordAttempt('PERSISTED', { variety });
   try {
-    const resp = await brokerOrderFetch(`https://api.kite.trade/orders/${variety}`, {
+    const resp = await orderTransport(`https://api.kite.trade/orders/${variety}`, {
       method: 'POST',
       headers,
       body: form,
@@ -443,21 +445,27 @@ export async function placeKiteOrderLive(orderTicket, clientOrderId = crypto.ran
   } catch (err) {
     recordAttempt('OUTCOME_UNKNOWN', { error: err.message });
     try {
-      const lookup = await brokerOrderFetch('https://api.kite.trade/orders', {
+      const lookup = await orderTransport('https://api.kite.trade/orders', {
         headers,
         timeoutMs: 8000,
         requireStaticIp: true,
       });
       const body = await lookup.json();
-      const found = (body.data || []).find((order) =>
-        order.tag === strategyId &&
-        String(order.tradingsymbol).toUpperCase() === String(orderTicket.tradingsymbol).toUpperCase() &&
-        String(order.transaction_type).toUpperCase() === String(orderTicket.transaction_type).toUpperCase() &&
-        Number(order.quantity) === Number(orderTicket.quantity) &&
-        String(order.order_type).toUpperCase() === String(orderTicket.order_type || 'MARKET').toUpperCase() &&
-        Date.now() - Date.parse(order.order_timestamp || '') < 120000
-      );
-      if (found) {
+      if (lookup.status !== 200 || body.status !== 'success') {
+        throw new Error(body.message || `Kite HTTP ${lookup.status}`);
+      }
+      const matchingOrders = (body.data || []).filter((order) => {
+        const orderAgeMs = Date.now() - Date.parse(order.order_timestamp || '');
+        return order.tag === strategyId &&
+          String(order.tradingsymbol).toUpperCase() === String(orderTicket.tradingsymbol).toUpperCase() &&
+          String(order.transaction_type).toUpperCase() === String(orderTicket.transaction_type).toUpperCase() &&
+          Number(order.quantity) === Number(orderTicket.quantity) &&
+          String(order.order_type).toUpperCase() === String(orderTicket.order_type || 'MARKET').toUpperCase() &&
+          orderAgeMs >= 0 &&
+          orderAgeMs < 120000;
+      });
+      if (matchingOrders.length === 1) {
+        const [found] = matchingOrders;
         recordAttempt('RECOVERED', { broker_order_id: found.order_id });
         return {
           ok: true,
@@ -466,6 +474,9 @@ export async function placeKiteOrderLive(orderTicket, clientOrderId = crypto.ran
           recovered: true,
           via_static_ip: true,
         };
+      }
+      if (matchingOrders.length > 1) {
+        recordAttempt('LOOKUP_AMBIGUOUS', { matching_order_ids: matchingOrders.map(({ order_id }) => order_id) });
       }
     } catch (lookupError) {
       recordAttempt('LOOKUP_FAILED', { error: lookupError.message });

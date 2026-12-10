@@ -5,7 +5,7 @@ import tailwindcss from '@tailwindcss/vite';
 import { defineConfig } from 'vite';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const apiTarget = process.env.VITE_API_TARGET || 'http://127.0.0.1:8000';
+const apiTarget = process.env.VITE_API_TARGET || 'http://127.0.0.1:3000';
 
 export default defineConfig({
   root: __dirname,

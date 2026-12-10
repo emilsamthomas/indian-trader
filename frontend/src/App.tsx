@@ -1,9 +1,15 @@
 import { useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertOctagon, AlertTriangle, Shield, ShieldOff } from 'lucide-react';
-import { quantApi } from './api/client';
+import { AlertOctagon, AlertTriangle, RefreshCw, Shield, ShieldOff } from 'lucide-react';
+import {
+  DISPLAY_API_BASE,
+  isBackendUnreachableError,
+  quantApi,
+} from './api/client';
 import type { ReconciliationDiffEntry, TradeSide } from './api/types';
+import { EgressPanel } from './components/EgressPanel';
 import { PanicConfirmModal } from './components/PanicConfirmModal';
+import { isAggregateAcceptancePassing } from './utils/acceptance';
 import { useDocumentVisible } from './hooks/useDocumentVisible';
 import { useIstClock } from './hooks/useIstClock';
 import { AuditScreen } from './screens/AuditScreen';
@@ -53,11 +59,29 @@ export default function App() {
   const [activeScreen, setActiveScreen] = useState<ScreenId>('terminal');
   const [symbol, setSymbol] = useState<string>('RELIANCE');
   const [validatorSide, setValidatorSide] = useState<TradeSide>('LONG');
-  const [demoMode, setDemoMode] = useState<boolean>(false);
+  // null = auto (live if reachable, demo fixtures fallback if VITE_API_BASE unreachable)
+  const [manualDemoMode, setManualDemoMode] = useState<boolean | null>(null);
   const [panicOpen, setPanicOpen] = useState<boolean>(false);
   const [actionBanner, setActionBanner] = useState<{ kind: 'info' | 'error'; text: string } | null>(
     null
   );
+
+  // Reachability probe against real backend so unreachable VITE_API_BASE triggers seamless Demo Mode fallback
+  const liveProbeQuery = useQuery({
+    queryKey: ['live-health-probe'],
+    queryFn: () => quantApi.getHealth(false),
+    enabled: manualDemoMode !== true,
+    retry: 1,
+    refetchInterval: isVisible ? 30000 : false,
+    refetchIntervalInBackground: false,
+  });
+
+  const autoDemoFallback =
+    manualDemoMode === null &&
+    liveProbeQuery.isError &&
+    isBackendUnreachableError(liveProbeQuery.error);
+
+  const demoMode = manualDemoMode === true || autoDemoFallback;
 
   // /api/health: IST clock sync, market_open, holiday indicator (stops polling when tab hidden)
   const healthQuery = useQuery({
@@ -67,7 +91,7 @@ export default function App() {
     refetchIntervalInBackground: false,
   });
 
-  // /api/state: 5s when armed, 30s when disarmed, halted when document hidden
+  // /api/state: 5s when armed, 30s when idle, halted when document hidden
   const stateQuery = useQuery({
     queryKey: ['state', demoMode],
     queryFn: () => quantApi.getState(demoMode),
@@ -81,7 +105,7 @@ export default function App() {
   const daemonState = stateQuery.data;
   const isArmed = Boolean(daemonState?.running);
 
-  // Also monitor /api/positions for global reconciliation divergence banner
+  // Monitor /api/positions for global unresolvable reconciliation divergence banner
   const reconPositionsQuery = useQuery({
     queryKey: ['positions', demoMode],
     queryFn: () => quantApi.getPositions(demoMode),
@@ -133,7 +157,16 @@ export default function App() {
   });
 
   const health = healthQuery.data;
-  const marketClosedOrHoliday = Boolean(health && (!health.market_open || health.holiday));
+  const outsideIstHours = istClock.hhmm < '09:15' || istClock.hhmm > '15:30';
+  const marketClosedOrHoliday = Boolean(
+    health?.holiday || (health && !health.market_open) || outsideIstHours
+  );
+
+  const marketBannerTitle = health?.holiday
+    ? 'NSE Market Holiday'
+    : health && !health.market_open
+      ? 'NSE Market Closed'
+      : 'Outside NSE Market Hours (09:15–15:30 IST)';
 
   const reconciliationDivergence = useMemo(() => {
     const stateRecon = daemonState?.reconciliation;
@@ -152,6 +185,15 @@ export default function App() {
       checkedAt: posRecon?.checked_at || stateRecon?.checked_at || null,
     };
   }, [daemonState?.reconciliation, reconPositionsQuery.data?.reconciliation]);
+
+  const acceptanceGate = useMemo(
+    () =>
+      isAggregateAcceptancePassing(
+        daemonState?.strategy_acceptance,
+        daemonState?.enabled_strategies
+      ),
+    [daemonState?.strategy_acceptance, daemonState?.enabled_strategies]
+  );
 
   const openPositionCount =
     daemonState?.computed?.open_positions_list?.length ??
@@ -172,7 +214,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col bg-[#070a10] text-[#e8eef7]">
-      {/* GLOBAL STICKY TOP BAR — Compact single-row (<52px) so mobile stays well below 15% sticky cap */}
+      {/* GLOBAL STICKY TOP BAR — Compact single-row (<52px) so mobile stays well below 15% sticky cap with PANIC pinned */}
       <header className="sticky top-0 z-30 bg-[#0a0f19] border-b border-[#1c2536] px-3 py-2">
         <div className="flex items-center justify-between gap-3">
           {/* Left: Brand + Desktop Navigation */}
@@ -211,14 +253,10 @@ export default function App() {
               </span>
               <span
                 className={`font-semibold whitespace-nowrap ${
-                  health?.holiday
-                    ? 'text-amber-400'
-                    : health?.market_open
-                      ? 'text-emerald-400'
-                      : 'text-amber-400'
+                  marketClosedOrHoliday ? 'text-amber-400' : 'text-emerald-400'
                 }`}
               >
-                {health ? (health.holiday ? 'HOLIDAY' : health.market_open ? 'OPEN' : 'CLOSED') : '—'}
+                {health?.holiday ? 'HOLIDAY' : marketClosedOrHoliday ? 'CLOSED' : 'OPEN'}
               </span>
             </div>
 
@@ -231,7 +269,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
-                setDemoMode((prev) => !prev);
+                setManualDemoMode(demoMode ? false : true);
                 setActionBanner(null);
               }}
               className={`px-2 py-1 text-[11px] font-medium rounded border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
@@ -239,9 +277,9 @@ export default function App() {
                   ? 'bg-sky-500/20 border-sky-400/50 text-sky-200'
                   : 'bg-[#0e1524] border-[#243044] text-[#8b9bb4] hover:text-[#e8eef7]'
               }`}
-              title="Toggle built-in demo dataset when backend is offline or market is closed"
+              title="Toggle built-in NSE fixture dataset (activates automatically if backend is unreachable)"
             >
-              {demoMode ? 'Demo On' : 'Demo'}
+              {autoDemoFallback ? 'Demo (Auto)' : demoMode ? 'Demo On' : 'Demo'}
             </button>
 
             {isArmed ? (
@@ -259,6 +297,11 @@ export default function App() {
                 type="button"
                 disabled={armMutation.isPending}
                 onClick={() => armMutation.mutate()}
+                title={
+                  daemonState?.execution_mode === 'kite_live' && !acceptanceGate.passed
+                    ? 'Aggregate strategy acceptance gate failed — server will refuse KITE LIVE arming'
+                    : 'Arm Auto-Pilot daemon'
+                }
                 className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold text-emerald-200 bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 rounded transition-colors cursor-pointer whitespace-nowrap shrink-0"
               >
                 <Shield className="w-3.5 h-3.5" />
@@ -283,7 +326,7 @@ export default function App() {
         <div className="flex items-center justify-between text-[11px] tabular-mono text-[#94a3b8]">
           <span>{istClock.hhmmss} IST</span>
           <span>
-            {health ? (health.holiday ? 'NSE HOLIDAY' : health.market_open ? 'NSE OPEN' : 'NSE CLOSED') : '—'} ·{' '}
+            {health?.holiday ? 'NSE HOLIDAY' : marketClosedOrHoliday ? 'NSE CLOSED' : 'NSE OPEN'} ·{' '}
             {modeBadge.text}
           </span>
         </div>
@@ -305,7 +348,38 @@ export default function App() {
         </nav>
       </div>
 
-      {/* PERSISTENT AMBER BANNER: Market Closed or NSE Holiday */}
+      {/* PERSISTENT EGRESS PANEL — Exit address, IP family, whitelist match status */}
+      <EgressPanel
+        egress={daemonState?.egress}
+        staticIp={daemonState?.static_ip}
+        auditLog={daemonState?.audit_log}
+        demoMode={demoMode}
+      />
+
+      {/* AUTO-DEMO FALLBACK NOTICE WHEN VITE_API_BASE IS UNREACHABLE */}
+      {autoDemoFallback && (
+        <div
+          role="status"
+          className="bg-sky-500/10 border-b border-sky-500/30 px-3 py-1.5 text-xs text-sky-200 flex flex-wrap items-center justify-between gap-2"
+        >
+          <span>
+            Express API unreachable at <strong className="tabular-mono">{DISPLAY_API_BASE}</strong> — rendering built-in NSE fixture dataset.
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setManualDemoMode(null);
+              void liveProbeQuery.refetch();
+            }}
+            className="inline-flex items-center gap-1 text-[11px] font-semibold text-sky-200 hover:text-white underline cursor-pointer whitespace-nowrap"
+          >
+            <RefreshCw className="w-3 h-3" />
+            <span>Retry Live</span>
+          </button>
+        </div>
+      )}
+
+      {/* PERSISTENT AMBER BANNER: Market Closed, Holiday, or Outside 09:15–15:30 IST */}
       {marketClosedOrHoliday && (
         <div
           role="status"
@@ -313,32 +387,33 @@ export default function App() {
         >
           <div className="flex items-center gap-2">
             <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-            <span className="font-semibold">
-              {health?.holiday ? 'NSE Market Holiday' : 'NSE Market Closed'}
-            </span>
+            <span className="font-semibold">{marketBannerTitle}</span>
             <span className="text-amber-200/80">
-              — Regular equities session is 09:15–15:30 IST. Live entries are halted.
+              — Regular NSE equities session is 09:15–15:30 IST. Live entries are halted.
             </span>
           </div>
           <span className="tabular-mono text-[11px] text-amber-300">
-            Server IST: {health?.ist_time}
+            IST: {health?.ist_time || `${istClock.date} ${istClock.hhmm}`}
           </span>
         </div>
       )}
 
-      {/* PERSISTENT RED BANNER: Reconciliation Divergence */}
+      {/* PERSISTENT RED BANNER: Reconciliation Divergence — Strictly Unresolvable / Non-Dismissible */}
       {reconciliationDivergence && (
         <div
           role="alert"
-          className="bg-red-600/20 border-b border-red-500/60 px-3 py-1.5 text-xs text-red-100 flex flex-wrap items-center justify-between gap-2"
+          aria-live="assertive"
+          className="bg-red-600/25 border-b border-red-500/70 px-3 py-2 text-xs text-red-100 flex flex-wrap items-center justify-between gap-2"
         >
           <div className="flex items-center gap-2">
-            <AlertOctagon className="w-3.5 h-3.5 text-red-400 shrink-0" />
-            <span className="font-bold text-red-200">RECONCILIATION DIVERGENCE</span>
+            <AlertOctagon className="w-4 h-4 text-red-400 shrink-0" />
+            <span className="font-bold text-red-200">
+              RECONCILIATION DIVERGENCE — UNRESOLVABLE IN UI
+            </span>
             <span className="tabular-mono text-red-100">
               {reconciliationDivergence.items.length > 0
                 ? reconciliationDivergence.items.join(' · ')
-                : 'Local and broker MIS positions do not match. New entries halted.'}
+                : 'Local and broker MIS positions do not match. New entries halted until broker state reconciles.'}
             </span>
           </div>
           <button
@@ -381,6 +456,7 @@ export default function App() {
             daemonState={daemonState}
             demoMode={demoMode}
             isVisible={isVisible}
+            nowMs={istClock.nowMs}
           />
         )}
 

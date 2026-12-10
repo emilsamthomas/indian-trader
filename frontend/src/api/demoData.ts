@@ -278,6 +278,51 @@ let demoState: DaemonState = {
     ipv6: '2406:da1a:demo:0001::1',
     proxy_url: 'https://zeroip.snipy.in:8443',
   },
+  egress: {
+    address: '2406:da1a:demo:0001::1',
+    family: 6,
+    whitelist_ip: '2406:da1a:demo:0001::1',
+    matches_whitelist: true,
+    checked_at: new Date().toISOString(),
+    source: 'demo_fixture',
+  },
+  strategy_acceptance: {
+    dataset: 'nse_nifty50_oos_2026Q3_walkforward',
+    assessed_at: new Date().toISOString(),
+    out_of_sample: true,
+    aggregate_acceptance: {
+      trades: 186,
+      expectancy_net_r: 0.09,
+      trade_sharpe: 0.88,
+      acceptance_passed: false,
+    },
+    by_strategy: {
+      ORB_REGIME: {
+        trades: 64,
+        expectancy_net_r: 0.14,
+        trade_sharpe: 1.18,
+        acceptance_passed: true,
+      },
+      VWAP_SMC_PULLBACK: {
+        trades: 58,
+        expectancy_net_r: 0.11,
+        trade_sharpe: 0.94,
+        acceptance_passed: true,
+      },
+      VWAP_BAND_REVERSION: {
+        trades: 40,
+        expectancy_net_r: 0.07,
+        trade_sharpe: 0.62,
+        acceptance_passed: true,
+      },
+      SQUEEZE_CLIMAX: {
+        trades: 24,
+        expectancy_net_r: 0.02,
+        trade_sharpe: 0.34,
+        acceptance_passed: false,
+      },
+    },
+  },
   computed: {
     max_daily_loss_inr: 600,
     max_trade_risk_inr: 300,
@@ -305,7 +350,7 @@ let demoSettings: SettingsResponse = {
       app_id: 'FYRS100-100',
       secret_id: 'fyer...1d9',
       access_token: 'eyJh...k32',
-      redirect_uri: 'http://127.0.0.1:8000/api/auth/fyers/callback',
+      redirect_uri: 'http://127.0.0.1:3000/api/auth/fyers/callback',
       configured: true,
     },
     gemini: {
@@ -536,7 +581,20 @@ export function mutateDemoAutopilotConfig(payload: AutopilotConfigPayload): Auto
 }
 
 export function demoArm(mode?: ExecutionMode): AutopilotActionResponse {
-  if (mode) demoState.execution_mode = mode;
+  const nextMode = mode || demoState.execution_mode;
+  if (nextMode === 'kite_live') {
+    const acc = demoState.strategy_acceptance;
+    const agg = acc?.aggregate_acceptance;
+    if (!acc || !acc.out_of_sample || !agg?.acceptance_passed || (agg?.trades ?? 0) < 200) {
+      return {
+        ok: false,
+        error:
+          'Refusing KITE LIVE arming: aggregate out-of-sample acceptance gate failed (186/200 trades, SQUEEZE_CLIMAX failed).',
+        state: getDemoState(),
+      };
+    }
+  }
+  demoState.execution_mode = nextMode;
   demoState.running = true;
   demoState.day_state.kill_switch_triggered = false;
   demoState.audit_log.unshift({

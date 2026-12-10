@@ -107,6 +107,30 @@ export interface StaticIpState {
   proxy_url: string;
 }
 
+export interface StrategyAcceptanceMetrics {
+  trades: number;
+  expectancy_net_r: number;
+  trade_sharpe: number;
+  acceptance_passed: boolean;
+}
+
+export interface StrategyAcceptance {
+  dataset: string;
+  assessed_at: string;
+  out_of_sample: boolean;
+  aggregate_acceptance: StrategyAcceptanceMetrics;
+  by_strategy: Record<string, StrategyAcceptanceMetrics>;
+}
+
+export interface EgressStatus {
+  address: string | null;
+  family: 4 | 6 | null;
+  whitelist_ip: string | null;
+  matches_whitelist: boolean | null;
+  checked_at?: string | null;
+  source?: string;
+}
+
 export interface ClosedTrade {
   date?: string;
   symbol: string;
@@ -153,6 +177,8 @@ export interface DaemonState {
   last_heartbeat_ist: string | null;
   reconciliation?: ReconciliationState;
   static_ip?: StaticIpState;
+  strategy_acceptance?: StrategyAcceptance | null;
+  egress?: EgressStatus | null;
   computed?: {
     max_daily_loss_inr: number;
     max_trade_risk_inr: number;

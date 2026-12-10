@@ -30,35 +30,64 @@ import {
   mutateDemoSettings,
 } from './demoData';
 
-const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined)?.replace(/\/+$/, '') || '';
+export const API_BASE =
+  (import.meta.env.VITE_API_BASE as string | undefined)?.trim().replace(/\/+$/, '') || '';
+
+export const DISPLAY_API_BASE = API_BASE || 'http://127.0.0.1:3000 (same-origin / proxy)';
 
 export class ApiError extends Error {
   status: number;
   payload: unknown;
+  unreachable: boolean;
 
-  constructor(message: string, status: number, payload?: unknown) {
+  constructor(message: string, status: number, payload?: unknown, unreachable = false) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.payload = payload;
+    this.unreachable = unreachable;
   }
+}
+
+export function isBackendUnreachableError(err: unknown): boolean {
+  if (!err) return false;
+  if (err instanceof ApiError) {
+    return err.unreachable || err.status === 0 || err.status === 502 || err.status === 504;
+  }
+  if (err instanceof TypeError) return true;
+  if (err instanceof Error) {
+    return /failed to fetch|networkerror|load failed|econnrefused|aborted/i.test(err.message);
+  }
+  return false;
 }
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const url = `${API_BASE}${path}`;
-  const resp = await fetch(url, {
-    ...init,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(init?.headers || {}),
-    },
-  });
+  let resp: Response;
+  try {
+    resp = await fetch(url, {
+      ...init,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(init?.headers || {}),
+      },
+    });
+  } catch (err) {
+    throw new ApiError(
+      err instanceof Error ? err.message : 'Backend unreachable',
+      0,
+      null,
+      true
+    );
+  }
 
   const text = await resp.text();
   let data: unknown = null;
+  let parsedJson = false;
   if (text) {
     try {
       data = JSON.parse(text);
+      parsedJson = true;
     } catch {
       data = { raw: text };
     }
@@ -70,7 +99,12 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
       (typeof obj.error === 'string' && obj.error) ||
       (typeof obj.detail === 'string' && obj.detail) ||
       `HTTP ${resp.status}`;
-    throw new ApiError(msg, resp.status, data);
+    const isProxyDown = resp.status === 502 || resp.status === 504;
+    throw new ApiError(msg, resp.status, data, isProxyDown);
+  }
+
+  if (text && !parsedJson) {
+    throw new ApiError('Unexpected non-JSON response from API endpoint', resp.status, data, true);
   }
 
   return data as T;

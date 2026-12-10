@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { quantApi } from '../api/client';
 import type { DaemonState, ExecutionMode, RiskProfile } from '../api/types';
+import { StrategyAcceptancePanel } from '../components/StrategyAcceptancePanel';
 
 interface SettingsScreenProps {
   daemonState?: DaemonState;
@@ -112,7 +113,14 @@ export function SettingsScreen({ daemonState, demoMode }: SettingsScreenProps) {
   const integ = settingsQuery.data?.integrations;
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-[1.25fr_1fr] gap-3">
+    <div className="flex flex-col gap-3">
+      <StrategyAcceptancePanel
+        acceptance={daemonState?.strategy_acceptance}
+        enabledStrategies={daemonState?.enabled_strategies}
+        executionMode={selectedMode}
+      />
+
+      <div className="grid grid-cols-1 lg:grid-cols-[1.25fr_1fr] gap-3">
       {/* LEFT: Risk Profile Form & Mode Switch */}
       <form
         onSubmit={(e) => {
@@ -481,6 +489,7 @@ export function SettingsScreen({ daemonState, demoMode }: SettingsScreenProps) {
           </div>
         ) : null}
       </section>
+      </div>
     </div>
   );
 }

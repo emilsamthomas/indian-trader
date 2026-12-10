@@ -25,7 +25,7 @@ A low-latency Indian stock market (NSE/BSE) intraday research, screening, fixed-
 ## Quick Start
 
 ```powershell
-# Node.js 22.13+ is required (built-in SQLite is used for audit/ledger storage).
+# Node.js 24+ is required because audit/ledger storage uses `node:sqlite` without experimental flags.
 npm install
 npm run dev
 ```

@@ -283,15 +283,25 @@ if (args.includes('--emit-signal')) {
   const rawJson = args.find((a) => a.startsWith('--record-fill=')).slice('--record-fill='.length);
   const fillsMap = JSON.parse(rawJson); // { SYMBOL: actualOpenPrice }
   const snap = evaluateSnapshot(candlesMap);
+  const lastSignal = [...readAndVerifyLedger()].reverse().find((r) => r.event_type === 'SIGNAL_PENDING_NEXT_OPEN');
+  const signalCloseBySym = Object.fromEntries((lastSignal?.selected || []).map((s) => [s.symbol, s.signal_close_inr]));
   const fills = Object.entries(fillsMap).map(([sym, openPx]) => {
     const px = Number(openPx);
+    const sigClose = signalCloseBySym[sym] ?? null;
+    const openGapPct = sigClose ? +(((px - sigClose) / sigClose) * 100).toFixed(2) : null;
     const qty = Math.floor(SPEC.slot_budget_inr / px);
-    const estRoundTrip2x = computeZerodhaCncCharges(px, px, qty, SPEC.cost_multiplier);
+    const notional = +(qty * px).toFixed(2);
+    const slotDriftPct = +(((notional - SPEC.slot_budget_inr) / SPEC.slot_budget_inr) * 100).toFixed(2);
+    const estRoundTrip2x = qty > 0 ? computeZerodhaCncCharges(px, px, qty, SPEC.cost_multiplier) : { total: 0 };
     return {
       symbol: sym,
+      signal_close_inr: sigClose,
       actual_open_fill_inr: px,
+      open_gap_pct: openGapPct,
       qty,
-      notional_inr: +(qty * px).toFixed(2),
+      notional_inr: notional,
+      slot_drift_pct: slotDriftPct,
+      gap_exceeded_slot: qty === 0,
       modeled_2x_charges_inr: estRoundTrip2x.total,
     };
   });
@@ -303,6 +313,11 @@ if (args.includes('--emit-signal')) {
     fills,
   });
   console.log(`Appended seq=${seq} (NEXT_OPEN_FILL_RECORDED) to ${LEDGER_PATH}`);
+  for (const f of fills) {
+    console.log(
+      `  ${f.symbol.padEnd(12)} open=₹${f.actual_open_fill_inr} (gap=${f.open_gap_pct ?? 'n/a'}%) qty=${f.qty} notional=₹${f.notional_inr} drift=${f.slot_drift_pct}%${f.gap_exceeded_slot ? ' [GAP_EXCEEDED_SLOT]' : ''}`
+    );
+  }
 } else {
   const rows = readAndVerifyLedger();
   console.log(`Ledger verified (${rows.length} events, monotonic seq OK, frozen engine SHA OK): ${LEDGER_PATH}`);

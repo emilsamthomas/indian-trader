@@ -40,6 +40,46 @@ import {
 
 const MIN_LIVE_CASH_INR = 5000.0;
 const HOLIDAYS_FILE = `${TRADER_DIR}/holidays.json`;
+const configuredMarketProtectionPct = process.env.MARKET_PROTECTION_PCT;
+export const MARKET_PROTECTION_PCT = configuredMarketProtectionPct === undefined
+  ? 1
+  : Number(configuredMarketProtectionPct);
+
+if (!Number.isFinite(MARKET_PROTECTION_PCT) || MARKET_PROTECTION_PCT <= 0) {
+  throw new Error('MARKET_PROTECTION_PCT must be a positive number.');
+}
+
+export function buildKiteOrderForm({
+  symbol,
+  transactionType,
+  qty,
+  orderType = 'MARKET',
+  price = null,
+  triggerPrice = null,
+  strategyId,
+}) {
+  const normalizedOrderType = orderType.toUpperCase();
+  const form = new URLSearchParams({
+    exchange: 'NSE',
+    tradingsymbol: symbol.toUpperCase(),
+    transaction_type: transactionType.toUpperCase(),
+    quantity: String(parseInt(qty, 10)),
+    product: 'MIS',
+    order_type: normalizedOrderType,
+    validity: 'DAY',
+    tag: strategyId,
+  });
+  if (normalizedOrderType === 'MARKET') {
+    form.set('market_protection', String(MARKET_PROTECTION_PCT));
+  }
+  if (price !== null && ['LIMIT', 'SL'].includes(normalizedOrderType)) {
+    form.set('price', String(price));
+  }
+  if (triggerPrice !== null && ['SL', 'SL-M'].includes(normalizedOrderType)) {
+    form.set('trigger_price', String(triggerPrice));
+  }
+  return form;
+}
 
 export function reconcilePositions(localPositions, brokerPositions) {
   const local = {};
@@ -212,22 +252,15 @@ async function kitePlaceMisOrder({
     };
   }
 
-  const form = new URLSearchParams({
-    exchange: 'NSE',
-    tradingsymbol: symbol.toUpperCase(),
-    transaction_type: transactionType.toUpperCase(),
-    quantity: String(parseInt(qty, 10)),
-    product: 'MIS',
-    order_type: orderType.toUpperCase(),
-    validity: 'DAY',
-    tag: strategyId,
+  const form = buildKiteOrderForm({
+    symbol,
+    transactionType,
+    qty,
+    orderType,
+    price,
+    triggerPrice,
+    strategyId,
   });
-  if (price !== null && ['LIMIT', 'SL'].includes(orderType.toUpperCase())) {
-    form.set('price', String(price));
-  }
-  if (triggerPrice !== null && ['SL', 'SL-M'].includes(orderType.toUpperCase())) {
-    form.set('trigger_price', String(triggerPrice));
-  }
 
   recordAttempt('PERSISTED');
   try {

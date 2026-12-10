@@ -1,7 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { checkMarketSession, reconcilePositions } from '../server/autopilot.mjs';
-import { calculateStrategyAcceptance, runWalkforwardBacktest } from '../server/strategyEngine.mjs';
+import {
+  calculateAggregateAcceptance,
+  calculateStrategyAcceptance,
+  runWalkforwardBacktest,
+} from '../server/strategyEngine.mjs';
 import {
   mergeRiskProfile,
   nseTickSize,
@@ -105,13 +109,21 @@ test('risk profile overrides cannot relax the hard trading limits', () => {
   assert.equal(profile.non_cas_flat_by, '15:10');
 });
 
-test('Stage G strategy acceptance requires 200 OOS trades and both performance thresholds', () => {
+test('Stage G acceptance requires 30 strategy trades and 200 aggregate trades with both performance thresholds', () => {
   const qualifying = Array.from({ length: 200 }, (_, index) => (index % 2 ? 0.1 : 0.2));
+  assert.equal(calculateStrategyAcceptance(qualifying.slice(0, 30)).acceptance_passed, true);
+  assert.equal(calculateStrategyAcceptance(qualifying.slice(0, 29)).acceptance_passed, false);
   assert.equal(calculateStrategyAcceptance(qualifying).acceptance_passed, true);
-  assert.equal(calculateStrategyAcceptance(qualifying.slice(1)).acceptance_passed, false);
+  assert.equal(calculateAggregateAcceptance(qualifying).acceptance_passed, true);
+  assert.equal(calculateAggregateAcceptance(qualifying.slice(1)).acceptance_passed, false);
 
   const weakSharpe = Array.from({ length: 200 }, (_, index) => (index % 2 ? -0.5 : 0.8));
   assert.equal(calculateStrategyAcceptance(weakSharpe).acceptance_passed, false);
+  assert.equal(calculateAggregateAcceptance(weakSharpe).acceptance_passed, false);
+
+  const weakExpectancy = Array.from({ length: 200 }, (_, index) => (index % 2 ? 0 : 0.05));
+  assert.equal(calculateStrategyAcceptance(weakExpectancy.slice(0, 30)).acceptance_passed, false);
+  assert.equal(calculateAggregateAcceptance(weakExpectancy).acceptance_passed, false);
 });
 
 test('walk-forward backtest reports the held-out split only when both partitions exist', () => {
@@ -138,8 +150,10 @@ test('walk-forward backtest reports the held-out split only when both partitions
   assert.equal(splitReport.out_of_sample, true);
   assert.equal(splitReport.split_date, dates[2]);
   assert.equal(splitReport.by_strategy.ORB_REGIME.trades, 0);
+  assert.equal(splitReport.aggregate_acceptance.trades, 0);
 
   const unsplitReport = runWalkforwardBacktest({ symbolCandles: makeCandles(dates.slice(0, 1)) });
   assert.equal(unsplitReport.out_of_sample, false);
   assert.equal(unsplitReport.split_date, null);
+  assert.equal(unsplitReport.aggregate_acceptance.trades, 0);
 });

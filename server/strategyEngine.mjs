@@ -20,7 +20,7 @@ export const ALL_STRATEGIES = [
   'SQUEEZE_CLIMAX',
 ];
 
-export function calculateStrategyAcceptance(netRValues) {
+function calculateAcceptance(netRValues, minimumTrades) {
   const values = netRValues.filter(Number.isFinite);
   const trades = values.length;
   const mean = trades ? values.reduce((sum, value) => sum + value, 0) / trades : 0;
@@ -38,8 +38,16 @@ export function calculateStrategyAcceptance(netRValues) {
     expectancy_net_r: expectancyNetR,
     trade_sharpe: sharpe,
     acceptance_passed:
-      trades >= 200 && standardDeviation > 0 && mean > 0.05 && mean / standardDeviation > 0.5,
+      trades >= minimumTrades && standardDeviation > 0 && mean > 0.05 && mean / standardDeviation > 0.5,
   };
+}
+
+export function calculateStrategyAcceptance(netRValues) {
+  return calculateAcceptance(netRValues, 30);
+}
+
+export function calculateAggregateAcceptance(netRValues) {
+  return calculateAcceptance(netRValues, 200);
 }
 
 function sessionVwapWithBands(todayBars) {
@@ -690,8 +698,8 @@ export function runWalkforwardBacktest({
   const avgNetR = totalTrades
     ? roundNum(closedTrades.reduce((a, t) => a + t.net_r, 0) / totalTrades, 3)
     : 0.0;
-  for (const trade of closedTrades) {
-    if (!outOfSampleDays.has(trade.date)) continue;
+  const outOfSampleTrades = closedTrades.filter((trade) => outOfSampleDays.has(trade.date));
+  for (const trade of outOfSampleTrades) {
     const stats = stratStats[trade.strategy];
     if (!stats) continue;
     stats.trades += 1;
@@ -701,6 +709,7 @@ export function runWalkforwardBacktest({
     stats.net_pnl = roundNum(stats.net_pnl + trade.net_pnl_inr, 2);
     stats.net_r_values.push(trade.net_r);
   }
+  const aggregateAcceptance = calculateAggregateAcceptance(outOfSampleTrades.map((trade) => trade.net_r));
   for (const stats of Object.values(stratStats)) {
     const acceptance = calculateStrategyAcceptance(stats.net_r_values);
     delete stats.net_r_values;
@@ -715,6 +724,7 @@ export function runWalkforwardBacktest({
     ending_capital_inr: equity,
     net_return_pct: startEquity ? roundNum(((equity - startEquity) / startEquity) * 100.0, 2) : 0.0,
     total_trades: totalTrades,
+    aggregate_acceptance: aggregateAcceptance,
     win_rate_pct: totalTrades ? roundNum((wins.length / totalTrades) * 100.0, 1) : 0.0,
     profit_factor: profitFactor,
     avg_net_r: avgNetR,

@@ -475,6 +475,10 @@ export function runWalkforwardBacktest({
     }
   }
   const sortedDays = Array.from(daysSet).sort();
+  const splitIndex = Math.floor(sortedDays.length * 0.7);
+  const splitOccurred = splitIndex > 0 && splitIndex < sortedDays.length;
+  const splitDate = splitOccurred ? sortedDays[splitIndex] : null;
+  const outOfSampleDays = new Set(splitOccurred ? sortedDays.slice(splitIndex) : []);
 
   const closedTrades = [];
   const equityCurve = [];
@@ -595,15 +599,6 @@ export function runWalkforwardBacktest({
           }
 
           const st = pos.strategy;
-          if (stratStats[st]) {
-            stratStats[st].trades += 1;
-            if (netPnl > 0) stratStats[st].wins += 1;
-            stratStats[st].gross_pnl = roundNum(stratStats[st].gross_pnl + grossPnl, 2);
-            stratStats[st].charges = roundNum(stratStats[st].charges + ch.total, 2);
-            stratStats[st].net_pnl = roundNum(stratStats[st].net_pnl + netPnl, 2);
-            stratStats[st].net_r_values.push(netR);
-          }
-
           closedTrades.push({
             date: day,
             symbol: sym,
@@ -695,6 +690,17 @@ export function runWalkforwardBacktest({
   const avgNetR = totalTrades
     ? roundNum(closedTrades.reduce((a, t) => a + t.net_r, 0) / totalTrades, 3)
     : 0.0;
+  for (const trade of closedTrades) {
+    if (!outOfSampleDays.has(trade.date)) continue;
+    const stats = stratStats[trade.strategy];
+    if (!stats) continue;
+    stats.trades += 1;
+    if (trade.net_pnl_inr > 0) stats.wins += 1;
+    stats.gross_pnl = roundNum(stats.gross_pnl + trade.gross_pnl_inr, 2);
+    stats.charges = roundNum(stats.charges + trade.charges_inr, 2);
+    stats.net_pnl = roundNum(stats.net_pnl + trade.net_pnl_inr, 2);
+    stats.net_r_values.push(trade.net_r);
+  }
   for (const stats of Object.values(stratStats)) {
     const acceptance = calculateStrategyAcceptance(stats.net_r_values);
     delete stats.net_r_values;
@@ -722,7 +728,8 @@ export function runWalkforwardBacktest({
     short_count: shortTrades.length,
     short_net_pnl_inr: roundNum(shortTrades.reduce((a, t) => a + t.net_pnl_inr, 0), 2),
     expectancy_gate_passed: avgNetR > 0 && profitFactor >= 1.15,
-    out_of_sample: true,
+    out_of_sample: splitOccurred,
+    split_date: splitDate,
     by_strategy: stratStats,
     equity_curve: equityCurve,
     recent_trades: closedTrades.slice(-25),

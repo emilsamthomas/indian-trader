@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { checkMarketSession, reconcilePositions } from '../server/autopilot.mjs';
-import { calculateStrategyAcceptance } from '../server/strategyEngine.mjs';
+import { calculateStrategyAcceptance, runWalkforwardBacktest } from '../server/strategyEngine.mjs';
 import {
   mergeRiskProfile,
   nseTickSize,
@@ -112,4 +112,34 @@ test('Stage G strategy acceptance requires 200 OOS trades and both performance t
 
   const weakSharpe = Array.from({ length: 200 }, (_, index) => (index % 2 ? -0.5 : 0.8));
   assert.equal(calculateStrategyAcceptance(weakSharpe).acceptance_passed, false);
+});
+
+test('walk-forward backtest reports the held-out split only when both partitions exist', () => {
+  const dates = ['2026-01-05', '2026-01-06', '2026-01-07', '2026-01-08'];
+  const makeCandles = (days) => ({
+    RELIANCE: days.flatMap((date) =>
+      Array.from({ length: 6 }, (_, index) => {
+        const minute = 15 + index * 5;
+        const hhmm = `${String(9 + Math.floor(minute / 60)).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')}`;
+        return {
+          ist: `${date}T${hhmm}:00+05:30`,
+          open: 100,
+          high: 100,
+          low: 100,
+          close: 100,
+          volume: 0,
+        };
+      })
+    ),
+  });
+
+  const splitReport = runWalkforwardBacktest({ symbolCandles: makeCandles(dates) });
+  assert.equal(splitReport.sessions_tested, dates.length);
+  assert.equal(splitReport.out_of_sample, true);
+  assert.equal(splitReport.split_date, dates[2]);
+  assert.equal(splitReport.by_strategy.ORB_REGIME.trades, 0);
+
+  const unsplitReport = runWalkforwardBacktest({ symbolCandles: makeCandles(dates.slice(0, 1)) });
+  assert.equal(unsplitReport.out_of_sample, false);
+  assert.equal(unsplitReport.split_date, null);
 });

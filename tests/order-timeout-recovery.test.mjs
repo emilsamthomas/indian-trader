@@ -15,10 +15,6 @@ const [{ saveIntegrations }, { placeKiteOrderLive }] = await Promise.all([
 ]);
 
 test('adopts an accepted order after the POST transport times out without posting twice', async (t) => {
-  t.after(() => {
-    fs.rmSync(traderDir, { recursive: true, force: true });
-  });
-
   saveIntegrations({
     kite: { api_key: 'test-api-key', access_token: 'test-access-token' },
     zero_ip: {
@@ -31,7 +27,10 @@ test('adopts an accepted order after the POST transport times out without postin
   });
 
   const database = new DatabaseSync(path.join(traderDir, 'state', 'trading.sqlite'));
-  t.after(() => database.close());
+  t.after(() => {
+    try { database.close(); } catch {}
+    try { fs.rmSync(traderDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); } catch {}
+  });
   const requests = [];
   let acceptedOrder;
 

@@ -15,6 +15,7 @@ import {
   roundToNseTick,
   sizeAndValidateSignal,
 } from './riskController.mjs';
+import { recordTrial } from './trialRegistry.mjs';
 
 const ROOT_DIR = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
@@ -517,10 +518,24 @@ export function runWalkforwardBacktest({
   riskProfile = null,
   enabledStrategies = null,
   compact = false,
+  costMultiplier = 1,
+  entryBarSelector = null,
 }) {
   const prof = mergeRiskProfile(riskProfile);
   const metaMap = loadNiftyMetadata();
   const tradeToTradeExcluded = loadTradeToTradeSymbols();
+  const normalizedCostMultiplier = Number(costMultiplier);
+  if (!Number.isFinite(normalizedCostMultiplier) || normalizedCostMultiplier < 0) {
+    throw new RangeError('costMultiplier must be a non-negative finite number.');
+  }
+  if (entryBarSelector !== null && typeof entryBarSelector !== 'function') {
+    throw new TypeError('entryBarSelector must be a function when provided.');
+  }
+  const trialCount = recordTrial({
+    riskProfile: prof,
+    enabledStrategies: [...(enabledStrategies || ALL_STRATEGIES)].sort(),
+    costMultiplier: normalizedCostMultiplier,
+  });
   let equity = Number(prof.capital_inr);
   const startEquity = equity;
   let peakEquity = equity;
@@ -580,7 +595,10 @@ export function runWalkforwardBacktest({
       trade_to_trade_excluded: [...tradeToTradeExcluded],
     };
 
+    const scheduledSignalsByTime = new Map();
     for (const hhmm of Array.from(allHhmms).sort()) {
+      const scheduledCandidates = scheduledSignalsByTime.get(hhmm) || [];
+      scheduledSignalsByTime.delete(hhmm);
       const pitMap = {};
       for (const [sym, dC] of Object.entries(dayBarsBySym)) {
         const upto = dC.filter((c) => c.ist.slice(11, 16) <= hhmm);
@@ -644,7 +662,7 @@ export function runWalkforwardBacktest({
         if (exitPrice !== null) {
           const qty = pos.qty;
           const grossPnl = (isLong ? exitPrice - pos.entry : pos.entry - exitPrice) * qty;
-          const ch = computeZerodhaMisCharges(pos.side, pos.entry, exitPrice, qty);
+          const ch = computeZerodhaMisCharges(pos.side, pos.entry, exitPrice, qty, normalizedCostMultiplier);
           const netPnl = roundNum(grossPnl - ch.total, 2);
           const netR = roundNum(netPnl / Math.max(pos.net_max_loss_inr, 1.0), 2);
 
@@ -689,12 +707,46 @@ export function runWalkforwardBacktest({
       if (Object.keys(dayState.open_positions).length >= parseInt(prof.max_concurrent_positions, 10)) continue;
 
       const regimeInfo = classifyMarketRegime(pitMap);
-      const candidates = [];
+      const candidates = scheduledCandidates;
       for (const [sym, pCandles] of Object.entries(pitMap)) {
         if (sym in dayState.open_positions) continue;
         if (pCandles[pCandles.length - 1].ist.slice(11, 16) !== hhmm) continue;
         const sigs = detectSignalsForSymbol(sym, pCandles, regimeInfo, enabledStrategies);
-        if (sigs.length) candidates.push(sigs[0]);
+        if (!sigs.length) continue;
+
+        let signal = sigs[0];
+        if (entryBarSelector) {
+          const selectedBar = entryBarSelector({
+            signal,
+            sessionBars: dayBarsBySym[sym],
+            signalTime: hhmm,
+          });
+          if (!selectedBar) continue;
+          const selectedDate = selectedBar.ist.slice(0, 10);
+          const selectedTime = selectedBar.ist.slice(11, 16);
+          const randomEntry = Number(selectedBar.close);
+          if (selectedDate !== day || selectedTime < hhmm || selectedTime < '09:30' || selectedTime > '13:30' ||
+            !Number.isFinite(randomEntry) || randomEntry <= 0) {
+            throw new RangeError('entryBarSelector must return a valid same-session bar at or after the signal time.');
+          }
+
+          const isLong = signal.side === 'LONG';
+          const stopDistance = isLong ? signal.entry - signal.stop : signal.stop - signal.entry;
+          const targetDistance = isLong ? signal.target - signal.entry : signal.entry - signal.target;
+          signal = {
+            ...signal,
+            entry: randomEntry,
+            stop: isLong ? randomEntry - stopDistance : randomEntry + stopDistance,
+            target: isLong ? randomEntry + targetDistance : randomEntry - targetDistance,
+          };
+          if (selectedTime > hhmm) {
+            const pending = scheduledSignalsByTime.get(selectedTime) || [];
+            pending.push(signal);
+            scheduledSignalsByTime.set(selectedTime, pending);
+            continue;
+          }
+        }
+        candidates.push(signal);
       }
 
       candidates.sort((a, b) => b.score - a.score);
@@ -789,6 +841,7 @@ export function runWalkforwardBacktest({
     ending_capital_inr: equity,
     net_return_pct: startEquity ? roundNum(((equity - startEquity) / startEquity) * 100.0, 2) : 0.0,
     total_trades: totalTrades,
+    trial_count: trialCount,
     aggregate_acceptance: aggregateAcceptance,
     win_rate_pct: totalTrades ? roundNum((wins.length / totalTrades) * 100.0, 1) : 0.0,
     profit_factor: profitFactor,

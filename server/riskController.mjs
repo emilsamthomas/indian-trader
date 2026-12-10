@@ -32,7 +32,11 @@ export function roundToNseTick(price, mode = 'nearest') {
   return roundNum(steps * tick, decimals);
 }
 
-export function computeZerodhaMisCharges(side, entryPrice, exitPrice, qty) {
+export function computeZerodhaMisCharges(side, entryPrice, exitPrice, qty, costMultiplier = 1) {
+  const multiplier = Number(costMultiplier);
+  if (!Number.isFinite(multiplier) || multiplier < 0) {
+    throw new RangeError('costMultiplier must be a non-negative finite number.');
+  }
   if (qty <= 0 || entryPrice <= 0 || exitPrice <= 0) {
     return { brokerage: 0.0, stt: 0.0, exchange: 0.0, sebi: 0.0, stamp: 0.0, gst: 0.0, total: 0.0 };
   }
@@ -54,13 +58,13 @@ export function computeZerodhaMisCharges(side, entryPrice, exitPrice, qty) {
   const total = brokerage + stt + exchangeFee + sebiFee + stampDuty + gst;
 
   return {
-    brokerage: roundNum(brokerage, 2),
-    stt: roundNum(stt, 2),
-    exchange: roundNum(exchangeFee, 2),
-    sebi: roundNum(sebiFee, 2),
-    stamp: roundNum(stampDuty, 2),
-    gst: roundNum(gst, 2),
-    total: roundNum(total, 2),
+    brokerage: roundNum(brokerage * multiplier, 2),
+    stt: roundNum(stt * multiplier, 2),
+    exchange: roundNum(exchangeFee * multiplier, 2),
+    sebi: roundNum(sebiFee * multiplier, 2),
+    stamp: roundNum(stampDuty * multiplier, 2),
+    gst: roundNum(gst * multiplier, 2),
+    total: roundNum(total * multiplier, 2),
   };
 }
 

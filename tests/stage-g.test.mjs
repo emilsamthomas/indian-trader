@@ -16,15 +16,17 @@ import {
   roundToNseTick,
   sizeAndValidateSignal,
 } from '../server/riskController.mjs';
+import { runRandomEntryNull } from '../server/nullHarness.mjs';
+import { COST_STRESS_MULTIPLIER } from '../server/validationStats.mjs';
 
-function withSecListCsv(contents, callback) {
+async function withSecListCsv(contents, callback) {
   const originalTraderDataDir = process.env.TRADER_DATA_DIR;
   const traderDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'walkforward-'));
   process.env.TRADER_DATA_DIR = traderDataDir;
   const securityListPath = path.join(traderDataDir, 'sec_list.csv');
   try {
     fs.writeFileSync(securityListPath, contents);
-    return callback(securityListPath);
+    return await callback(securityListPath);
   } finally {
     if (originalTraderDataDir === undefined) delete process.env.TRADER_DATA_DIR;
     else process.env.TRADER_DATA_DIR = originalTraderDataDir;
@@ -145,7 +147,7 @@ test('Stage G acceptance requires 30 strategy trades and 200 aggregate trades wi
   assert.equal(calculateAggregateAcceptance(weakExpectancy).acceptance_passed, false);
 });
 
-test('walk-forward backtest reports the held-out split only when both partitions exist', () => {
+test('walk-forward backtest reports the held-out split only when both partitions exist', async () => {
   const dates = ['2026-01-05', '2026-01-06', '2026-01-07', '2026-01-08'];
   const makeCandles = (days) => ({
     RELIANCE: days.flatMap((date) =>
@@ -164,13 +166,14 @@ test('walk-forward backtest reports the held-out split only when both partitions
     ),
   });
 
-  withSecListCsv('SYMBOL,SERIES\n', () => {
+  await withSecListCsv('SYMBOL,SERIES\n', () => {
     const splitReport = runWalkforwardBacktest({ symbolCandles: makeCandles(dates) });
     assert.equal(splitReport.sessions_tested, dates.length);
     assert.equal(splitReport.out_of_sample, true);
     assert.equal(splitReport.split_date, dates[2]);
     assert.equal(splitReport.by_strategy.ORB_REGIME.trades, 0);
     assert.equal(splitReport.aggregate_acceptance.trades, 0);
+    assert.ok(Number.isInteger(splitReport.trial_count));
     assert.equal('expectancy_gate_passed' in splitReport, false);
     assert.ok(Array.isArray(splitReport.equity_curve));
     assert.ok(Array.isArray(splitReport.recent_trades));
@@ -190,7 +193,7 @@ test('walk-forward backtest reports the held-out split only when both partitions
   });
 });
 
-test('walk-forward backtest rejects an ORB candidate at the upper circuit band and BE/BZ symbols', () => {
+test('walk-forward backtest rejects an ORB candidate at the upper circuit band and BE/BZ symbols', async () => {
   const metadata = loadNiftyMetadata().RELIANCE;
   const originalBand = metadata.band;
   const bar = (date, minute, open, high, low, close, volume = 100) => ({
@@ -213,15 +216,44 @@ test('walk-forward backtest rejects an ORB candidate at the upper circuit band a
     const low = index < 3 ? 99.9 : Math.min(open, close) - 0.015;
     today.push(bar('2026-01-06', 15 + index * 5, open, high, low, close, index === 14 ? 200 : 100));
   }
+  today.push(bar('2026-01-06', 90, 100.19, 102, 100.1, 101));
   const symbolCandles = { RELIANCE: [...previousSession, ...today] };
   const tradesOnCandidateDay = (report) =>
     report.equity_curve.find((session) => session.date === '2026-01-06').trades;
 
-  withSecListCsv('SYMBOL,NAME OF COMPANY,SERIES\nRELIANCE,Reliance Industries Ltd.,EQ\n', (securityListPath) => {
+  await withSecListCsv('SYMBOL,NAME OF COMPANY,SERIES\nRELIANCE,Reliance Industries Ltd.,EQ\n', async (securityListPath) => {
     try {
       metadata.band = null;
       const baseline = runWalkforwardBacktest({ symbolCandles, enabledStrategies: ['ORB_REGIME'] });
       assert.equal(tradesOnCandidateDay(baseline), 1, 'fixture should produce an ORB candidate');
+      assert.ok(baseline.avg_net_r > 0);
+
+      const costStressed = runWalkforwardBacktest({
+        symbolCandles,
+        enabledStrategies: ['ORB_REGIME'],
+        costMultiplier: COST_STRESS_MULTIPLIER,
+      });
+      assert.ok(costStressed.avg_net_r > 0);
+
+      const nullResult = await runRandomEntryNull({
+        symbolCandles,
+        enabledStrategies: ['ORB_REGIME'],
+        iterations: 3,
+        seed: 42,
+        real_r: baseline.avg_net_r,
+      });
+      const repeatedNullResult = await runRandomEntryNull({
+        symbolCandles,
+        enabledStrategies: ['ORB_REGIME'],
+        iterations: 3,
+        seed: 42,
+        real_r: baseline.avg_net_r,
+      });
+      assert.deepEqual(nullResult, repeatedNullResult);
+      assert.equal(nullResult.iterations, 3);
+      assert.ok(Number.isFinite(nullResult.null_mean_r));
+      assert.ok(Number.isFinite(nullResult.null_p95_r));
+      assert.ok(nullResult.percentile >= 0 && nullResult.percentile <= 100);
 
       metadata.band = 0.2;
       const atUpperBand = runWalkforwardBacktest({ symbolCandles, enabledStrategies: ['ORB_REGIME'] });

@@ -8,7 +8,8 @@
     "build": "vite build --config frontend/vite.config.js",
     "start": "NODE_ENV=production node server.mjs",
     "lint": "oxlint frontend/src server server.mjs",
-    "test": "node --test"
+    "test": "node --test",
+    "validate": "node --test tests/validation.test.mjs tests/stage-g.test.mjs"
   },
   "engines": {
     "node": ">=24"

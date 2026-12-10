@@ -484,6 +484,12 @@ class AutoPilotDaemon {
       dataset,
       assessed_at: new Date().toISOString(),
       out_of_sample: report.out_of_sample === true,
+      aggregate_acceptance: {
+        trades: Number(report.aggregate_acceptance?.trades || 0),
+        expectancy_net_r: Number(report.aggregate_acceptance?.expectancy_net_r || 0),
+        trade_sharpe: Number(report.aggregate_acceptance?.trade_sharpe || 0),
+        acceptance_passed: Boolean(report.aggregate_acceptance?.acceptance_passed),
+      },
       by_strategy: Object.fromEntries(
         ALL_STRATEGIES.map((strategy) => {
           const stats = report.by_strategy?.[strategy] || {};
@@ -540,15 +546,20 @@ class AutoPilotDaemon {
         const stats = evidence?.by_strategy?.[strategy];
         return (
           evidence?.out_of_sample !== true ||
-          Number(stats?.trades || 0) < 200 ||
-          Number(stats?.expectancy_net_r || 0) <= 0.05 ||
-          Number(stats?.trade_sharpe || 0) <= 0.5
+          stats?.acceptance_passed !== true ||
+          Number(stats?.trades || 0) < 30
         );
       });
-      if (failedStrategies.length) {
+      const aggregate = evidence?.aggregate_acceptance;
+      const aggregateFailed = (
+        evidence?.out_of_sample !== true ||
+        aggregate?.acceptance_passed !== true ||
+        Number(aggregate?.trades || 0) < 200
+      );
+      if (failedStrategies.length || aggregateFailed) {
         return {
           ok: false,
-          error: `Live trading requires out-of-sample results for every enabled strategy (at least 200 trades, expectancy > 0.05R net, and trade Sharpe > 0.5). Failed: ${failedStrategies.join(', ')}.`,
+          error: `Live trading requires out-of-sample results with at least 30 trades per enabled strategy and 200 aggregate trades (expectancy > 0.05R net and trade Sharpe > 0.5). Failed strategies: ${failedStrategies.join(', ') || 'none'}; aggregate: ${aggregateFailed ? 'failed' : 'passed'}.`,
         };
       }
     }

@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { checkMarketSession, reconcilePositions } from '../server/autopilot.mjs';
-import { calculateStrategyAcceptance } from '../server/strategyEngine.mjs';
+import {
+  calculateAggregateAcceptance,
+  calculateStrategyAcceptance,
+} from '../server/strategyEngine.mjs';
 import {
   mergeRiskProfile,
   nseTickSize,
@@ -105,11 +108,19 @@ test('risk profile overrides cannot relax the hard trading limits', () => {
   assert.equal(profile.non_cas_flat_by, '15:10');
 });
 
-test('Stage G strategy acceptance requires 200 OOS trades and both performance thresholds', () => {
+test('Stage G acceptance requires 30 strategy trades and 200 aggregate trades with both performance thresholds', () => {
   const qualifying = Array.from({ length: 200 }, (_, index) => (index % 2 ? 0.1 : 0.2));
+  assert.equal(calculateStrategyAcceptance(qualifying.slice(0, 30)).acceptance_passed, true);
+  assert.equal(calculateStrategyAcceptance(qualifying.slice(0, 29)).acceptance_passed, false);
   assert.equal(calculateStrategyAcceptance(qualifying).acceptance_passed, true);
-  assert.equal(calculateStrategyAcceptance(qualifying.slice(1)).acceptance_passed, false);
+  assert.equal(calculateAggregateAcceptance(qualifying).acceptance_passed, true);
+  assert.equal(calculateAggregateAcceptance(qualifying.slice(1)).acceptance_passed, false);
 
   const weakSharpe = Array.from({ length: 200 }, (_, index) => (index % 2 ? -0.5 : 0.8));
   assert.equal(calculateStrategyAcceptance(weakSharpe).acceptance_passed, false);
+  assert.equal(calculateAggregateAcceptance(weakSharpe).acceptance_passed, false);
+
+  const weakExpectancy = Array.from({ length: 200 }, (_, index) => (index % 2 ? 0 : 0.05));
+  assert.equal(calculateStrategyAcceptance(weakExpectancy.slice(0, 30)).acceptance_passed, false);
+  assert.equal(calculateAggregateAcceptance(weakExpectancy).acceptance_passed, false);
 });

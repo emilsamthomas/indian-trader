@@ -24,6 +24,7 @@ export const ALL_STRATEGIES = [
   'VWAP_SMC_PULLBACK',
   'VWAP_BAND_REVERSION',
   'SQUEEZE_CLIMAX',
+  'RS_LEADER_EOD',
 ];
 
 function parseCsvRow(line) {
@@ -194,7 +195,7 @@ export function classifyMarketRegime(symbolSeriesMap) {
       breadth_above_vwap_pct: breadthPct,
       avg_choppiness: avgChop,
       favored_sides: ['LONG', 'SHORT'],
-      active_strategies: ['ORB_REGIME', 'VWAP_SMC_PULLBACK', 'SQUEEZE_CLIMAX'],
+      active_strategies: ['ORB_REGIME', 'VWAP_SMC_PULLBACK', 'SQUEEZE_CLIMAX', 'RS_LEADER_EOD'],
       summary: `Bullish Institutional Breadth (${breadthPct}% > VWAP, CHOP ${avgChop}) — favoring Long Breakouts & VWAP/SMC Pullbacks.`,
     };
   }
@@ -204,7 +205,7 @@ export function classifyMarketRegime(symbolSeriesMap) {
       breadth_above_vwap_pct: breadthPct,
       avg_choppiness: avgChop,
       favored_sides: ['SHORT', 'LONG'],
-      active_strategies: ['ORB_REGIME', 'VWAP_SMC_PULLBACK', 'SQUEEZE_CLIMAX'],
+      active_strategies: ['ORB_REGIME', 'VWAP_SMC_PULLBACK', 'SQUEEZE_CLIMAX', 'RS_LEADER_EOD'],
       summary: `Bearish Institutional Pressure (${(100 - breadthPct).toFixed(1)}% < VWAP, CHOP ${avgChop}) — favoring Intraday Short Breakdowns & VWAP Rejections.`,
     };
   }
@@ -263,9 +264,16 @@ export function detectSignalsForSymbol(
   detectSmcStructures(candles.slice(-40));
 
   const signals = [];
+  const isMiddayLull = hhmm >= '11:30' && hhmm <= '13:30';
 
-  // STRATEGY 1: ORB_REGIME
-  if (allowed.has('ORB_REGIME') && chop <= 52.0 && hhmm >= '09:30' && hhmm <= '11:45') {
+  // STRATEGY 1: ORB_REGIME (blocked during midday lull unless low chop & strong institutional RVOL)
+  if (
+    allowed.has('ORB_REGIME') &&
+    chop <= (isMiddayLull ? 46.0 : 52.0) &&
+    hhmm >= '09:30' &&
+    hhmm <= '11:45' &&
+    (!isMiddayLull || rvol >= 1.5)
+  ) {
     const orSpan = Math.max(orHigh - orLow, atr * 0.8);
     const pctOverOrh = ((price - orHigh) / orHigh) * 100.0;
     const freshLongCross = prevBar.close <= orHigh * 1.0005 && latestBar.close > latestBar.open;
@@ -282,14 +290,14 @@ export function detectSignalsForSymbol(
       const stopDist = Math.max(price - orMid, atr * 1.4, price * 0.0072);
       if (stopDist <= price * 0.016) {
         const score = 75 + Math.min(14, Math.trunc((rvol - 1.0) * 10)) + (regime === 'BULL_TREND' ? 7 : 0);
-        if (regime !== 'BEAR_TREND' || score >= 84) {
+        if (regime !== 'BEAR_TREND' || (score >= 86 && rvol >= 1.6)) {
           signals.push({
             symbol,
             strategy: 'ORB_REGIME',
             side: 'LONG',
             entry: price,
             stop: price - stopDist,
-            target: price + stopDist * 2.0,
+            target: price + stopDist * 2.2,
             score: Math.min(97, score),
             time_ist: latestBar.ist,
             hhmm,
@@ -315,14 +323,14 @@ export function detectSignalsForSymbol(
       const stopDist = Math.max(orMid - price, atr * 1.4, price * 0.0072);
       if (stopDist <= price * 0.016) {
         const score = 75 + Math.min(14, Math.trunc((rvol - 1.0) * 10)) + (regime === 'BEAR_TREND' ? 7 : 0);
-        if (regime !== 'BULL_TREND' || score >= 84) {
+        if (regime !== 'BULL_TREND' || (score >= 86 && rvol >= 1.6)) {
           signals.push({
             symbol,
             strategy: 'ORB_REGIME',
             side: 'SHORT',
             entry: price,
             stop: price + stopDist,
-            target: price - stopDist * 2.0,
+            target: price - stopDist * 2.2,
             score: Math.min(97, score),
             time_ist: latestBar.ist,
             hhmm,
@@ -333,8 +341,14 @@ export function detectSignalsForSymbol(
     }
   }
 
-  // STRATEGY 2: VWAP_SMC_PULLBACK
-  if (allowed.has('VWAP_SMC_PULLBACK') && chop <= 48.0 && todayBars.length >= 8 && hhmm <= '12:45') {
+  // STRATEGY 2: VWAP_SMC_PULLBACK (stricter chop & RVOL during midday lull)
+  if (
+    allowed.has('VWAP_SMC_PULLBACK') &&
+    chop <= (isMiddayLull ? 44.0 : 48.0) &&
+    todayBars.length >= 8 &&
+    hhmm <= '12:45' &&
+    (!isMiddayLull || rvol >= 1.4)
+  ) {
     const [earlyVwap] = sessionVwapWithBands(todayBars.slice(0, Math.max(3, todayBars.length - 5)));
     const vwapSlopePct = earlyVwap ? ((vwap - earlyVwap) / earlyVwap) * 100.0 : 0.0;
     const dayHigh = Math.max(...todayBars.slice(0, -1).map((c) => c.high));
@@ -509,6 +523,65 @@ export function detectSignalsForSymbol(
     }
   }
 
+  // STRATEGY 5: RS_LEADER_EOD (Cross-Sectional Morning Relative-Strength Leader held to EOD)
+  if (
+    allowed.has('RS_LEADER_EOD') &&
+    (hhmm === '09:40' || hhmm === '09:45') &&
+    todayBars.length >= 5
+  ) {
+    const sessionOpen = todayBars[0].open;
+    const intraPct = sessionOpen > 0 ? ((price - sessionOpen) / sessionOpen) * 100.0 : 0.0;
+    const breadth = Number(regimeInfo?.breadth_above_vwap_pct ?? 50.0);
+
+    if (
+      regime === 'BULL_TREND' &&
+      breadth >= 65.0 &&
+      intraPct >= 1.0 &&
+      intraPct <= 2.8 &&
+      price > orHigh &&
+      price > vwap &&
+      rvol >= 1.2
+    ) {
+      const stopDist = roundNum(price * 0.012, 2);
+      const score = Math.min(98, 82 + Math.trunc(intraPct * 4) + Math.min(6, Math.trunc((breadth - 65) / 5)));
+      signals.push({
+        symbol,
+        strategy: 'RS_LEADER_EOD',
+        side: 'LONG',
+        entry: price,
+        stop: price - stopDist,
+        target: price + stopDist * 4.0,
+        score,
+        time_ist: latestBar.ist,
+        hhmm,
+        rationale: `Morning RS Leader (+${intraPct.toFixed(2)}% > ORH & VWAP) with ${breadth.toFixed(0)}% market breadth — EOD trend hold.`,
+      });
+    } else if (
+      regime === 'BEAR_TREND' &&
+      breadth <= 35.0 &&
+      intraPct <= -1.0 &&
+      intraPct >= -2.8 &&
+      price < orLow &&
+      price < vwap &&
+      rvol >= 1.2
+    ) {
+      const stopDist = roundNum(price * 0.012, 2);
+      const score = Math.min(98, 82 + Math.trunc(Math.abs(intraPct) * 4) + Math.min(6, Math.trunc((35 - breadth) / 5)));
+      signals.push({
+        symbol,
+        strategy: 'RS_LEADER_EOD',
+        side: 'SHORT',
+        entry: price,
+        stop: price + stopDist,
+        target: price - stopDist * 4.0,
+        score,
+        time_ist: latestBar.ist,
+        hhmm,
+        rationale: `Morning RS Laggard (${intraPct.toFixed(2)}% < ORL & VWAP) with ${(100 - breadth).toFixed(0)}% bear breadth — EOD trend hold.`,
+      });
+    }
+  }
+
   signals.sort((a, b) => b.score - a.score);
   return signals;
 }
@@ -519,6 +592,7 @@ export function runWalkforwardBacktest({
   enabledStrategies = null,
   compact = false,
   costMultiplier = 1,
+  zeroBrokerage = false,
   entryBarSelector = null,
 }) {
   const prof = mergeRiskProfile(riskProfile);
@@ -663,7 +737,10 @@ export function runWalkforwardBacktest({
           const qty = pos.qty;
           const grossPnl = (isLong ? exitPrice - pos.entry : pos.entry - exitPrice) * qty;
           const ch = computeZerodhaMisCharges(pos.side, pos.entry, exitPrice, qty, normalizedCostMultiplier);
-          const netPnl = roundNum(grossPnl - ch.total, 2);
+          const effectiveCharges = zeroBrokerage
+            ? roundNum(Math.max(0, ch.total - ch.brokerage * 1.18), 2)
+            : ch.total;
+          const netPnl = roundNum(grossPnl - effectiveCharges, 2);
           const netR = roundNum(netPnl / Math.max(pos.net_max_loss_inr, 1.0), 2);
 
           equity = roundNum(equity + netPnl, 2);
@@ -690,7 +767,7 @@ export function runWalkforwardBacktest({
             entry: pos.entry,
             exit: exitPrice,
             gross_pnl_inr: roundNum(grossPnl, 2),
-            charges_inr: ch.total,
+            charges_inr: effectiveCharges,
             net_pnl_inr: netPnl,
             net_r: netR,
             reason: exitReason,

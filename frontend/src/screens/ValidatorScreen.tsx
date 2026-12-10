@@ -1,7 +1,7 @@
 import { useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { quantApi } from '../api/client';
-import type { TradeSide } from '../api/types';
+import type { PaperSimulateEntryResponse, TradeSide } from '../api/types';
 import { formatINR, formatNumber, formatPct } from '../utils/format';
 
 interface ValidatorScreenProps {
@@ -26,9 +26,18 @@ export function ValidatorScreen({
   demoMode,
   onInspectChart,
 }: ValidatorScreenProps) {
+  const queryClient = useQueryClient();
   const [inputSymbol, setInputSymbol] = useState(initialSymbol);
   const [activeSymbol, setActiveSymbol] = useState(initialSymbol);
   const [side, setSide] = useState<TradeSide>(initialSide);
+  const [paperResult, setPaperResult] = useState<PaperSimulateEntryResponse | null>(null);
+
+  const stateQuery = useQuery({
+    queryKey: ['state', demoMode],
+    queryFn: () => quantApi.getState(demoMode),
+    staleTime: 10000,
+  });
+  const isKiteLive = stateQuery.data?.execution_mode === 'kite_live';
 
   const validateQuery = useQuery({
     queryKey: ['validate', activeSymbol, side, demoMode],
@@ -37,10 +46,34 @@ export function ValidatorScreen({
     staleTime: 15000,
   });
 
+  const paperEntryMutation = useMutation({
+    mutationFn: () =>
+      quantApi.simulatePaperEntry(
+        {
+          symbol: activeSymbol,
+          side,
+          entry_price: validateQuery.data?.snapshot?.last_price,
+          strategy: 'MANUAL_VALIDATOR',
+          rationale: `Validator ${side} (${validateQuery.data?.score ?? 0}/100)`,
+        },
+        demoMode
+      ),
+    onSuccess: (res) => {
+      setPaperResult(res);
+      if (res.ok) {
+        void queryClient.invalidateQueries({ queryKey: ['state'] });
+      }
+    },
+    onError: (err: Error) => {
+      setPaperResult({ ok: false, error: err.message });
+    },
+  });
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const clean = inputSymbol.trim().toUpperCase();
     if (!clean) return;
+    setPaperResult(null);
     setActiveSymbol(clean);
   };
 
@@ -74,7 +107,10 @@ export function ValidatorScreen({
               <button
                 key={s}
                 type="button"
-                onClick={() => setSide(s)}
+                onClick={() => {
+                  setSide(s);
+                  setPaperResult(null);
+                }}
                 className={`px-2.5 py-1 text-xs tabular-mono rounded transition-colors cursor-pointer ${
                   side === s
                     ? s === 'LONG'
@@ -98,6 +134,28 @@ export function ValidatorScreen({
 
           <button
             type="button"
+            disabled={isKiteLive || paperEntryMutation.isPending || !snap}
+            onClick={() => paperEntryMutation.mutate()}
+            title={
+              isKiteLive
+                ? 'Blocked in KITE LIVE mode (paper-only)'
+                : `Simulate ${side} paper entry through risk controller`
+            }
+            className={`px-2.5 py-1.5 text-xs font-semibold border rounded transition-colors cursor-pointer whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed ${
+              side === 'LONG'
+                ? 'text-emerald-200 bg-emerald-500/20 hover:bg-emerald-500/30 border-emerald-500/50'
+                : 'text-red-200 bg-red-500/20 hover:bg-red-500/30 border-red-500/50'
+            }`}
+          >
+            {paperEntryMutation.isPending
+              ? 'Sizing…'
+              : isKiteLive
+                ? 'Paper Only'
+                : `Paper ${side} (Sim)`}
+          </button>
+
+          <button
+            type="button"
             onClick={() => onInspectChart(activeSymbol)}
             className="px-2.5 py-1.5 text-xs font-medium text-[#cbd5e1] bg-[#141c2c] hover:bg-[#1d283d] border border-[#243044] rounded transition-colors cursor-pointer whitespace-nowrap"
           >
@@ -105,6 +163,34 @@ export function ValidatorScreen({
           </button>
         </form>
       </div>
+
+      {paperResult && (
+        <div
+          className={`px-3 py-2 rounded-md border text-xs tabular-mono flex flex-wrap items-center justify-between gap-2 ${
+            paperResult.ok
+              ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200'
+              : 'bg-amber-500/15 border-amber-500/40 text-amber-200'
+          }`}
+        >
+          {paperResult.ok && paperResult.position ? (
+            <span>
+              Paper position opened: <strong>{paperResult.position.side}</strong>{' '}
+              <strong>{paperResult.position.qty}</strong> {paperResult.position.symbol} @{' '}
+              {formatINR(paperResult.position.entry)} · SL {formatINR(paperResult.position.stop)} ·
+              TGT {formatINR(paperResult.position.target)}
+            </span>
+          ) : (
+            <span>Paper entry blocked: {paperResult.error || 'Risk controller rejected setup.'}</span>
+          )}
+          <button
+            type="button"
+            onClick={() => setPaperResult(null)}
+            className="text-[11px] underline opacity-80 hover:opacity-100 cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {validateQuery.isLoading ? (
         <div className="p-6 bg-[#0c111c] border border-[#1c2536] rounded-md text-xs text-[#8b9bb4] tabular-mono">

@@ -196,7 +196,22 @@ export function FixedScaleChart({
       autoscaleInfoProvider: fixedAutoscale,
     });
 
-    const formattedCandles = candles.map((c) => ({
+    const dedupedCandles = Array.from(
+      new Map(
+        candles
+          .filter(
+            (c) =>
+              Number.isFinite(Number(c.time)) &&
+              Number.isFinite(Number(c.open)) &&
+              Number.isFinite(Number(c.high)) &&
+              Number.isFinite(Number(c.low)) &&
+              Number.isFinite(Number(c.close))
+          )
+          .map((c) => [Number(c.time), c])
+      ).values()
+    ).sort((a, b) => Number(a.time) - Number(b.time));
+
+    const formattedCandles = dedupedCandles.map((c) => ({
       time: toIstTime(c.time),
       open: c.open,
       high: c.high,
@@ -217,7 +232,7 @@ export function FixedScaleChart({
       scaleMargins: { top: 0.85, bottom: 0 },
     });
     volSeries.setData(
-      candles.map((c) => ({
+      dedupedCandles.map((c) => ({
         time: toIstTime(c.time),
         value: c.volume || 0,
         color: instSet.has(c.time)
@@ -229,7 +244,15 @@ export function FixedScaleChart({
     );
 
     // Session VWAP overlay (inherits same fixed bounds so it never triggers autoscale)
-    if (vwapSeries.length > 0) {
+    const dedupedVwap = Array.from(
+      new Map(
+        vwapSeries
+          .filter((v) => Number.isFinite(Number(v.time)) && Number.isFinite(Number(v.vwap)))
+          .map((v) => [Number(v.time), v])
+      ).values()
+    ).sort((a, b) => Number(a.time) - Number(b.time));
+
+    if (dedupedVwap.length > 0) {
       const vwapLine = chart.addSeries(LineSeries, {
         color: '#f59e0b',
         lineWidth: 2,
@@ -239,7 +262,7 @@ export function FixedScaleChart({
         autoscaleInfoProvider: fixedAutoscale,
       });
       vwapLine.setData(
-        vwapSeries.map((v) => ({
+        dedupedVwap.map((v) => ({
           time: toIstTime(v.time),
           value: v.vwap,
         }))
@@ -343,8 +366,12 @@ export function FixedScaleChart({
       });
     };
 
-    chart.timeScale().fitContent();
-    enforceLockedYScale();
+    const fitAndLock = () => {
+      chart.timeScale().fitContent();
+      enforceLockedYScale();
+    };
+    fitAndLock();
+    const rafId = window.requestAnimationFrame(fitAndLock);
 
     // Re-assert fixed Y-bounds whenever X-axis zoom or pan changes
     const onLogicalRangeChange = () => {
@@ -364,6 +391,7 @@ export function FixedScaleChart({
     resizeObserver.observe(el);
 
     return () => {
+      window.cancelAnimationFrame(rafId);
       chart.timeScale().unsubscribeVisibleLogicalRangeChange(onLogicalRangeChange);
       resizeObserver.disconnect();
       chart.remove();
@@ -371,6 +399,7 @@ export function FixedScaleChart({
     };
   }, [
     symbol,
+    interval,
     candles,
     vwapSeries,
     instBarTimes,

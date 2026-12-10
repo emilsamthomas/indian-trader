@@ -3,6 +3,14 @@
  * Pure in-memory store with env-var fallbacks (ephemeral-safe for AI Studio).
  */
 
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT_DIR = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const TRADER_DIR = path.resolve(process.env.TRADER_DATA_DIR || path.join(ROOT_DIR, 'trader-in'));
+const INTEGRATIONS_FILE = path.join(TRADER_DIR, 'state', 'integrations.json');
+
 export const IST_OFFSET_MS = 5.5 * 3600 * 1000;
 
 export function formatIstDateTime(epochSec) {
@@ -124,7 +132,7 @@ export function loadNiftyMetadata() {
 const integrationsState = {
   data_provider: 'auto',
   execution_broker: 'zerodha_paper',
-  mode: 'replay',
+  mode: 'live',
   replay_clock: '2026-10-19 10:15',
   kite: {
     api_key: '',
@@ -153,6 +161,36 @@ const integrationsState = {
     self_certified: false,
   },
 };
+
+function loadPersistedIntegrations() {
+  try {
+    if (!fs.existsSync(INTEGRATIONS_FILE)) return;
+    const saved = JSON.parse(fs.readFileSync(INTEGRATIONS_FILE, 'utf8'));
+    if (!saved || typeof saved !== 'object') return;
+    for (const [k, v] of Object.entries(saved)) {
+      if (v && typeof v === 'object' && !Array.isArray(v) && integrationsState[k] && typeof integrationsState[k] === 'object') {
+        Object.assign(integrationsState[k], v);
+      } else if (v !== undefined) {
+        integrationsState[k] = v;
+      }
+    }
+  } catch {
+    // ignore corrupt/missing persisted integrations
+  }
+}
+
+function persistIntegrations() {
+  try {
+    fs.mkdirSync(path.dirname(INTEGRATIONS_FILE), { recursive: true });
+    const tmp = `${INTEGRATIONS_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(integrationsState, null, 2), 'utf8');
+    fs.renameSync(tmp, INTEGRATIONS_FILE);
+  } catch {
+    // ignore disk persistence errors in read-only environments
+  }
+}
+
+loadPersistedIntegrations();
 
 const tradingConfigState = {
   budget: 30000,
@@ -216,8 +254,14 @@ export function getIntegrations(maskSecrets = false) {
   if (!data.fyers.app_id && process.env.FYERS_APP_ID) {
     data.fyers.app_id = process.env.FYERS_APP_ID;
   }
+  if (!data.fyers.secret_id && process.env.FYERS_SECRET_ID) {
+    data.fyers.secret_id = process.env.FYERS_SECRET_ID;
+  }
   if (!data.fyers.access_token && process.env.FYERS_ACCESS_TOKEN) {
     data.fyers.access_token = process.env.FYERS_ACCESS_TOKEN;
+  }
+  if (process.env.FYERS_REDIRECT_URI) {
+    data.fyers.redirect_uri = process.env.FYERS_REDIRECT_URI.trim();
   }
   if (!data.compliance.strategy_id && process.env.SEBI_STRATEGY_ID) {
     data.compliance.strategy_id = process.env.SEBI_STRATEGY_ID.trim();
@@ -300,5 +344,6 @@ export function saveIntegrations(updates) {
   const execMode = integrationsState.execution_broker || 'zerodha_paper';
   saveTradingConfig({ paper: execMode === 'zerodha_paper' });
   portfolioState.paper = execMode === 'zerodha_paper';
+  persistIntegrations();
   return getIntegrations(true);
 }

@@ -408,3 +408,205 @@ export interface UniverseResponse {
   count: number;
   nifty50: UniverseSymbol[];
 }
+
+export interface WatchlistItem {
+  symbol: string;
+  name: string;
+  industry: string;
+  nifty50: boolean;
+  cas: boolean;
+  ltp: number;
+  prev_close: number;
+  day_change_pct: number;
+  vwap: number;
+  vwap_dist_pct: number;
+  rvol: number;
+  chop_14: number;
+  orb_status: 'ABOVE_ORH' | 'BELOW_ORL' | 'INSIDE' | string;
+  bias: 'BULL' | 'BEAR' | 'NEUTRAL' | string;
+  strength_score: number;
+  has_position: boolean;
+  signal: {
+    side: TradeSide;
+    strategy: string;
+    score: number;
+  } | null;
+  source?: string;
+}
+
+export interface WatchlistResponse {
+  ok: boolean;
+  mode?: string;
+  count: number;
+  updated_at?: string;
+  items: WatchlistItem[];
+}
+
+export interface BacktestRunPayload {
+  dataset?: 'live_recent' | 'nifty50_oct19' | 'reliance_60d' | 'fyers_history';
+  capital_inr?: number;
+  max_days?: number;
+  enabled_strategies?: string[];
+}
+
+export interface BacktestRunResponse {
+  ok: boolean;
+  dataset: string;
+  symbols_count: number;
+  error?: string;
+  report?: {
+    sessions_tested: number;
+    starting_capital_inr: number;
+    ending_capital_inr: number;
+    net_return_pct: number;
+    total_trades: number;
+    win_rate_pct: number;
+    profit_factor: number;
+    gross_pnl_inr: number;
+    total_charges_inr: number;
+    net_pnl_inr: number;
+    max_drawdown_pct: number;
+    out_of_sample: boolean;
+    split_date?: string;
+  };
+}
+
+export interface HistoryStatusResponse {
+  ok: boolean;
+  interval: string;
+  dir: string;
+  symbols_count: number;
+  total_bytes: number;
+  total_mb: number;
+  total_candles: number;
+  earliest_ts?: number | null;
+  latest_ts?: number | null;
+  symbols?: Array<{
+    symbol: string;
+    candles: number;
+    bytes: number;
+    earliest_ts?: number | null;
+    latest_ts?: number | null;
+  }>;
+  error?: string;
+}
+
+export interface MorningPrepItem {
+  symbol: string;
+  name?: string;
+  industry: string;
+  ltp: number;
+  prev_close?: number;
+  two_day_return_pct: number;
+  close_loc_pct: number;
+  iep_gap_pct: number;
+  rvol: number;
+  direction: 'LONG' | 'SHORT' | string;
+  prep_score: number;
+  catalyst?: string;
+}
+
+export interface MorningPrepSector {
+  sector: string;
+  avg_return_pct: number;
+  count: number;
+  top_symbol?: string;
+}
+
+export interface MorningPrepResponse {
+  ok: boolean;
+  mode?: string;
+  updated_at?: string;
+  preopen_live?: boolean;
+  sectors: MorningPrepSector[];
+  in_play: MorningPrepItem[];
+  error?: string;
+}
+
+export interface OneMinFootprintHit {
+  symbol: string;
+  industry?: string;
+  ltp: number;
+  rvol_1m: number;
+  surge: boolean;
+  direction: 'BULL' | 'BEAR' | string;
+  trigger: string;
+  vwap_dist_pct?: number;
+  bar_change_pct?: number;
+  time_ist?: string;
+}
+
+export interface OneMinFootprintResponse {
+  ok: boolean;
+  mode?: string;
+  updated_at?: string;
+  scanned: number;
+  hits: OneMinFootprintHit[];
+  error?: string;
+}
+
+export interface PaperSimulateEntryPayload {
+  symbol: string;
+  side: TradeSide;
+  entry_price?: number;
+  stop_loss?: number;
+  target?: number;
+  strategy?: string;
+  rationale?: string;
+  ignore_session_window?: boolean;
+}
+
+export interface PaperSimulateEntryResponse {
+  ok: boolean;
+  position?: OpenPosition;
+  state?: DaemonState;
+  error?: string;
+}
+
+export interface BacktestTunePayload {
+  dataset?: 'live_recent' | 'nifty50_oct19' | 'reliance_60d' | 'fyers_history';
+  rule_prompt?: string;
+  capital_inr?: number;
+  risk_per_trade_pct?: number;
+  min_net_rr?: number;
+  max_charge_to_risk_pct?: number;
+  enabled_strategies?: string[];
+  zero_brokerage?: boolean;
+  trials?: number;
+}
+
+export interface BacktestTuneResponse {
+  ok: boolean;
+  dataset: string;
+  symbols_count: number;
+  parsed_overrides?: Record<string, unknown>;
+  applied_profile?: {
+    capital_inr: number;
+    risk_per_trade_pct: number;
+    min_net_rr: number;
+    max_charge_to_risk_pct: number;
+    enabled_strategies: string[];
+  };
+  baseline_oos?: {
+    trades: number;
+    win_rate_pct?: number;
+    expectancy_r?: number;
+    sharpe?: number;
+    net_pnl_inr?: number;
+  };
+  stress_2x_oos?: {
+    trades: number;
+    win_rate_pct?: number;
+    expectancy_r?: number;
+    sharpe?: number;
+    net_pnl_inr?: number;
+  };
+  dsr?: {
+    dsr: number;
+    expected_max_sr: number;
+    trials: number;
+    trades: number;
+    pass: boolean;
+  };
+  error?: string;
+}

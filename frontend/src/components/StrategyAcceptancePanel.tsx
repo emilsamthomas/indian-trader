@@ -1,16 +1,22 @@
-import { AlertOctagon, CheckCircle2, XCircle } from 'lucide-react';
-import type { StrategyAcceptance } from '../api/types';
+import { useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { AlertOctagon, CheckCircle2, FlaskConical, Play, XCircle } from 'lucide-react';
+import { quantApi } from '../api/client';
+import type { BacktestRunResponse, BacktestTuneResponse, StrategyAcceptance } from '../api/types';
 import {
   evaluateStrategyPassed,
   formatExpectancyR,
   formatSharpe,
   isAggregateAcceptancePassing,
 } from '../utils/acceptance';
+import { formatINR, formatSignedINR } from '../utils/format';
 
 interface StrategyAcceptancePanelProps {
   acceptance: StrategyAcceptance | null | undefined;
   enabledStrategies?: string[];
   executionMode?: string;
+  capitalInr?: number;
+  demoMode?: boolean;
 }
 
 const KNOWN_STRATEGIES = [
@@ -18,13 +24,36 @@ const KNOWN_STRATEGIES = [
   'VWAP_SMC_PULLBACK',
   'VWAP_BAND_REVERSION',
   'SQUEEZE_CLIMAX',
+  'RS_LEADER_EOD',
 ];
+
+type DatasetId = 'fyers_history' | 'nifty50_oct19' | 'live_recent' | 'reliance_60d';
 
 export function StrategyAcceptancePanel({
   acceptance,
   enabledStrategies = KNOWN_STRATEGIES,
   executionMode,
+  capitalInr = 30000,
+  demoMode = false,
 }: StrategyAcceptancePanelProps) {
+  const queryClient = useQueryClient();
+  const [dataset, setDataset] = useState<DatasetId>('fyers_history');
+  const [capitalInput, setCapitalInput] = useState<string>(String(Math.round(capitalInr)));
+  const [lastRun, setLastRun] = useState<BacktestRunResponse | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [ruleLabOpen, setRuleLabOpen] = useState(false);
+  const [rulePrompt, setRulePrompt] = useState('RS_LEADER_EOD, risk 1%, max charges 15%');
+  const [zeroBrokerage, setZeroBrokerage] = useState(false);
+  const [tuneResult, setTuneResult] = useState<BacktestTuneResponse | null>(null);
+
+  const historyQuery = useQuery({
+    queryKey: ['history-status', demoMode],
+    queryFn: () => quantApi.getHistoryStatus('5m', demoMode),
+    staleTime: 60_000,
+    retry: false,
+  });
+  const hist = historyQuery.data;
+
   const gate = isAggregateAcceptancePassing(acceptance, enabledStrategies);
   const agg = acceptance?.aggregate_acceptance;
   const enabledSet = new Set(enabledStrategies);
@@ -36,6 +65,82 @@ export function StrategyAcceptancePanel({
       ...Object.keys(acceptance?.by_strategy || {}),
     ])
   );
+
+  const backtestMutation = useMutation({
+    mutationFn: () => {
+      const cap = Number(capitalInput);
+      return quantApi.runBacktest(
+        {
+          dataset,
+          capital_inr: Number.isFinite(cap) && cap >= 5000 ? cap : capitalInr,
+          enabled_strategies: enabledStrategies,
+        },
+        demoMode
+      );
+    },
+    onSuccess: (res) => {
+      setLastRun(res);
+      if (!res.ok) {
+        setActionError(res.error || 'Backtest failed.');
+      } else {
+        setActionError(null);
+        void queryClient.invalidateQueries({ queryKey: ['state'] });
+      }
+    },
+    onError: (err: Error) => {
+      setActionError(err.message);
+    },
+  });
+
+  const tuneMutation = useMutation({
+    mutationFn: () => {
+      const cap = Number(capitalInput);
+      return quantApi.tuneBacktest(
+        {
+          dataset,
+          rule_prompt: rulePrompt,
+          capital_inr: Number.isFinite(cap) && cap >= 5000 ? cap : capitalInr,
+          zero_brokerage: zeroBrokerage,
+        },
+        demoMode
+      );
+    },
+    onSuccess: (res) => {
+      setTuneResult(res);
+      if (!res.ok) {
+        setActionError(res.error || 'Rule Lab stress test failed.');
+      } else {
+        setActionError(null);
+      }
+    },
+    onError: (err: Error) => {
+      setActionError(err.message);
+    },
+  });
+
+  const toggleStrategyMutation = useMutation({
+    mutationFn: (nextEnabled: string[]) =>
+      quantApi.updateAutopilotConfig({ enabled_strategies: nextEnabled }, demoMode),
+    onSuccess: () => {
+      setActionError(null);
+      void queryClient.invalidateQueries({ queryKey: ['state'] });
+    },
+    onError: (err: Error) => {
+      setActionError(err.message);
+    },
+  });
+
+  const handleToggleStrategy = (name: string) => {
+    const isCurrentlyEnabled = enabledSet.has(name);
+    if (isCurrentlyEnabled && enabledStrategies.length <= 1) {
+      setActionError('At least one strategy must remain enabled.');
+      return;
+    }
+    const next = isCurrentlyEnabled
+      ? enabledStrategies.filter((s) => s !== name)
+      : [...enabledStrategies, name];
+    toggleStrategyMutation.mutate(next);
+  };
 
   return (
     <section
@@ -55,7 +160,58 @@ export function StrategyAcceptancePanel({
           </span>
         </div>
 
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] tabular-mono">
+        <div className="flex flex-wrap items-center gap-2 text-[11px] tabular-mono">
+          {/* Interactive Walk-Forward Controls */}
+          <div className="flex flex-wrap items-center gap-1.5 mr-1">
+            <select
+              aria-label="Backtest dataset"
+              value={dataset}
+              onChange={(e) => setDataset(e.target.value as DatasetId)}
+              className="px-2 py-0.5 text-[11px] bg-[#070a10] border border-[#243044] rounded text-[#e8eef7] focus:outline-none focus:border-sky-500"
+            >
+              <option value="fyers_history">
+                {hist && hist.symbols_count > 0
+                  ? `fyers_history (${hist.symbols_count} sym · ${hist.total_mb} MB)`
+                  : 'fyers_history (run fetch-history.mjs)'}
+              </option>
+              <option value="nifty50_oct19">nifty50_oct19 (24 sym)</option>
+              <option value="live_recent">live_recent (12 sym)</option>
+              <option value="reliance_60d">reliance_60d (60d)</option>
+            </select>
+            <input
+              type="number"
+              min={5000}
+              step={5000}
+              aria-label="Backtest capital INR"
+              value={capitalInput}
+              onChange={(e) => setCapitalInput(e.target.value)}
+              className="w-20 px-2 py-0.5 text-[11px] bg-[#070a10] border border-[#243044] rounded text-[#e8eef7] focus:outline-none focus:border-sky-500"
+              title="Capital (INR) for walk-forward sizing"
+            />
+            <button
+              type="button"
+              disabled={backtestMutation.isPending}
+              onClick={() => backtestMutation.mutate()}
+              className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold text-sky-200 bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/40 rounded transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <Play className="w-3 h-3" />
+              <span>{backtestMutation.isPending ? 'Running…' : 'Run Backtest'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setRuleLabOpen((prev) => !prev)}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold border rounded transition-colors cursor-pointer ${
+                ruleLabOpen
+                  ? 'text-violet-200 bg-violet-500/25 border-violet-400/50'
+                  : 'text-[#94a3b8] bg-[#070a10] hover:text-violet-200 border-[#243044]'
+              }`}
+              title="Test natural-language rules with 2x cost stress & Deflated Sharpe Ratio"
+            >
+              <FlaskConical className="w-3 h-3" />
+              <span>Rule Lab</span>
+            </button>
+          </div>
+
           <span className="text-[#8b9bb4]">
             Aggregate:{' '}
             <strong className="text-[#e8eef7]">{agg ? agg.trades : 0}</strong>/200 trades
@@ -100,6 +256,121 @@ export function StrategyAcceptancePanel({
           )}
         </div>
       </div>
+
+      {/* Rule Lab Drawer (NL Parser + 2x Cost Stress + Deflated Sharpe Ratio) */}
+      {ruleLabOpen && (
+        <div className="px-3 py-2.5 bg-[#090d16] border-b border-violet-500/30 space-y-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              value={rulePrompt}
+              onChange={(e) => setRulePrompt(e.target.value)}
+              placeholder='e.g. "RS_LEADER_EOD, min RR 1.8, max charges 15%, risk 1%"'
+              className="flex-1 min-w-[220px] px-2.5 py-1 text-xs bg-[#070a10] border border-[#243044] rounded text-[#e8eef7] placeholder:text-[#4b5b73] focus:outline-none focus:border-violet-400"
+            />
+            <label className="inline-flex items-center gap-1.5 text-[11px] text-[#cbd5e1] cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={zeroBrokerage}
+                onChange={(e) => setZeroBrokerage(e.target.checked)}
+                className="accent-violet-400"
+              />
+              <span>Zero-Brok (STT only)</span>
+            </label>
+            <button
+              type="button"
+              disabled={tuneMutation.isPending}
+              onClick={() => tuneMutation.mutate()}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-violet-100 bg-violet-600/25 hover:bg-violet-600/35 border border-violet-500/50 rounded transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <FlaskConical className="w-3.5 h-3.5" />
+              <span>{tuneMutation.isPending ? 'Stress Testing…' : 'Test 2x Cost + DSR'}</span>
+            </button>
+          </div>
+          {tuneResult?.ok && (
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] tabular-mono text-[#cbd5e1] bg-[#0c111c] border border-[#1c2536] rounded px-2.5 py-1.5">
+              <span>
+                Parsed: RR≥<strong>{tuneResult.applied_profile?.min_net_rr}</strong> · Fees≤
+                <strong>{tuneResult.applied_profile?.max_charge_to_risk_pct}%</strong> · Risk{' '}
+                <strong>{tuneResult.applied_profile?.risk_per_trade_pct}%</strong>
+              </span>
+              <span>
+                1x OOS Exp:{' '}
+                <strong
+                  className={
+                    (tuneResult.baseline_oos?.expectancy_r ?? -1) > 0
+                      ? 'text-emerald-400'
+                      : 'text-red-400'
+                  }
+                >
+                  {formatExpectancyR(tuneResult.baseline_oos?.expectancy_r)}
+                </strong>{' '}
+                ({tuneResult.baseline_oos?.trades ?? 0} tr)
+              </span>
+              <span>
+                2x Cost Exp:{' '}
+                <strong
+                  className={
+                    (tuneResult.stress_2x_oos?.expectancy_r ?? -1) > 0
+                      ? 'text-emerald-400'
+                      : 'text-red-400'
+                  }
+                >
+                  {formatExpectancyR(tuneResult.stress_2x_oos?.expectancy_r)}
+                </strong>
+              </span>
+              <span>
+                DSR ({tuneResult.dsr?.trials ?? 12} trials):{' '}
+                <strong
+                  className={tuneResult.dsr?.pass ? 'text-emerald-400' : 'text-amber-300'}
+                >
+                  {((tuneResult.dsr?.dsr ?? 0) * 100).toFixed(1)}%
+                </strong>
+              </span>
+              <span
+                className={`font-semibold ${
+                  tuneResult.dsr?.pass ? 'text-emerald-400' : 'text-amber-400'
+                }`}
+              >
+                {tuneResult.dsr?.pass ? 'ROBUST EDGE' : 'NEEDS MORE OOS / LOWER COST'}
+              </span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Last Run Metrics Strip */}
+      {lastRun?.ok && lastRun.report && (
+        <div className="px-3 py-1.5 bg-sky-500/10 border-b border-sky-500/30 text-[11px] text-sky-100 flex flex-wrap items-center gap-x-4 gap-y-1 tabular-mono">
+          <span>
+            Last Run ({lastRun.dataset}, {lastRun.symbols_count} syms · {lastRun.report.sessions_tested}d):
+          </span>
+          <span>
+            Win Rate: <strong>{lastRun.report.win_rate_pct}%</strong>
+          </span>
+          <span>
+            PF: <strong>{lastRun.report.profit_factor}</strong>
+          </span>
+          <span>
+            Net P&amp;L:{' '}
+            <strong className={lastRun.report.net_pnl_inr >= 0 ? 'text-emerald-300' : 'text-red-300'}>
+              {formatSignedINR(lastRun.report.net_pnl_inr)}
+            </strong>
+          </span>
+          <span>
+            Charges: <strong>{formatINR(lastRun.report.total_charges_inr)}</strong>
+          </span>
+          <span>
+            Max DD: <strong>{lastRun.report.max_drawdown_pct}%</strong>
+          </span>
+        </div>
+      )}
+
+      {actionError && (
+        <div className="px-3 py-1.5 bg-amber-500/15 border-b border-amber-500/40 text-xs text-amber-200">
+          {actionError}
+        </div>
+      )}
 
       {/* Prominent Banner Whenever Aggregate Gate Fails */}
       {!gate.passed && (
@@ -155,8 +426,20 @@ export function StrategyAcceptancePanel({
                   <td className="py-1.5 px-3 font-semibold text-[#e8eef7] whitespace-nowrap">
                     {name}
                   </td>
-                  <td className="py-1.5 px-3 text-[11px] text-[#8b9bb4] whitespace-nowrap">
-                    {isEnabled ? 'Enabled' : 'Disabled'}
+                  <td className="py-1.5 px-3 text-[11px] whitespace-nowrap">
+                    <button
+                      type="button"
+                      disabled={toggleStrategyMutation.isPending}
+                      onClick={() => handleToggleStrategy(name)}
+                      className={`px-2 py-0.5 rounded border text-[10px] font-semibold transition-colors cursor-pointer ${
+                        isEnabled
+                          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40 hover:bg-emerald-500/25'
+                          : 'bg-[#0e1524] text-[#64748b] border-[#243044] hover:text-[#cbd5e1]'
+                      }`}
+                      title={`Click to ${isEnabled ? 'disable' : 'enable'} ${name}`}
+                    >
+                      {isEnabled ? 'Enabled' : 'Disabled'}
+                    </button>
                   </td>
                   <td
                     className={`py-1.5 px-3 text-right ${

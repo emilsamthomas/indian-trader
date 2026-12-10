@@ -8,6 +8,10 @@
  */
 
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import { fileURLToPath } from 'node:url';
 import {
   formatIstDateTime,
   getIntegrations,
@@ -15,6 +19,63 @@ import {
   nowIstParts,
   parseIstToEpoch,
 } from './configStore.mjs';
+
+const PROVIDERS_ROOT_DIR = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+
+export function getLocalHistorySummary(interval = '5m') {
+  const traderDir = path.resolve(process.env.TRADER_DATA_DIR || path.join(PROVIDERS_ROOT_DIR, 'trader-in'));
+  const historyDir = path.join(traderDir, 'history');
+  if (!fs.existsSync(historyDir)) {
+    return { available: false, symbols: 0, total_mb: 0, files: [] };
+  }
+  const suffix = `_${interval}.json.gz`;
+  const files = fs.readdirSync(historyDir).filter((f) => f.endsWith(suffix));
+  let bytes = 0;
+  for (const f of files) {
+    try {
+      bytes += fs.statSync(path.join(historyDir, f)).size;
+    } catch {
+      // ignore stat errors
+    }
+  }
+  return {
+    available: files.length > 0,
+    symbols: files.length,
+    total_mb: roundNum(bytes / (1024 * 1024), 2),
+    files: files.map((f) => f.replace(suffix, '')),
+  };
+}
+
+export function loadLocalHistoryCandles(interval = '5m', maxSymbols = 50, maxDays = 180) {
+  const traderDir = path.resolve(process.env.TRADER_DATA_DIR || path.join(PROVIDERS_ROOT_DIR, 'trader-in'));
+  const historyDir = path.join(traderDir, 'history');
+  if (!fs.existsSync(historyDir)) return {};
+  const suffix = `_${interval}.json.gz`;
+  const files = fs.readdirSync(historyDir).filter((f) => f.endsWith(suffix)).slice(0, maxSymbols);
+  const cutoffSec = maxDays > 0 ? Math.floor(Date.now() / 1000) - maxDays * 86400 : 0;
+  const out = {};
+  for (const f of files) {
+    const sym = f.replace(suffix, '').toUpperCase();
+    try {
+      const parsed = JSON.parse(zlib.gunzipSync(fs.readFileSync(path.join(historyDir, f))).toString('utf8'));
+      const rows = (parsed.candles || []).filter((r) => Number(r[0]) >= cutoffSec);
+      if (rows.length >= 20) {
+        out[sym] = rows.map((r) => ({
+          time: Math.trunc(r[0]),
+          ist: formatIstDateTime(Math.trunc(r[0])),
+          open: Number(r[1]),
+          high: Number(r[2]),
+          low: Number(r[3]),
+          close: Number(r[4]),
+          volume: Math.trunc(r[5]),
+        }));
+      }
+    } catch {
+      // skip corrupt history file
+    }
+  }
+  return out;
+}
 import { roundNum } from './riskController.mjs';
 import { brokerOrderFetch, getZeroIpConfig } from './zeroIpProxy.mjs';
 import { appendOrderAttempt } from './stateStore.mjs';

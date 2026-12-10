@@ -1,10 +1,19 @@
 import type {
   AutopilotActionResponse,
   AutopilotConfigPayload,
+  BacktestRunPayload,
+  BacktestRunResponse,
+  BacktestTunePayload,
+  BacktestTuneResponse,
   CandleInterval,
   DaemonState,
   ExecutionMode,
   HealthResponse,
+  HistoryStatusResponse,
+  MorningPrepResponse,
+  OneMinFootprintResponse,
+  PaperSimulateEntryPayload,
+  PaperSimulateEntryResponse,
   PositionsResponse,
   SettingsResponse,
   SettingsUpdatePayload,
@@ -13,6 +22,7 @@ import type {
   TradeSide,
   UniverseResponse,
   ValidateResponse,
+  WatchlistResponse,
 } from './types';
 import {
   demoArm,
@@ -192,6 +202,131 @@ export const quantApi = {
   async getUniverse(demoMode = false): Promise<UniverseResponse> {
     if (demoMode) return getDemoUniverse();
     return requestJson<UniverseResponse>('/api/universe');
+  },
+
+  /** GET /api/watchlist/ranked — live strength-ranked NSE watchlist */
+  async getRankedWatchlist(demoMode = false): Promise<WatchlistResponse> {
+    if (demoMode) {
+      const uni = getDemoUniverse();
+      return {
+        ok: true,
+        mode: 'demo',
+        count: uni.nifty50.length,
+        items: uni.nifty50.slice(0, 16).map((u, idx) => ({
+          symbol: u.symbol,
+          name: u.name,
+          industry: u.industry,
+          nifty50: u.nifty50,
+          cas: u.cas,
+          ltp: u.base_price ?? 1200,
+          prev_close: u.base_price ?? 1200,
+          day_change_pct: Number((((idx % 5) - 2) * 0.65).toFixed(2)),
+          vwap: u.base_price ?? 1200,
+          vwap_dist_pct: Number((((idx % 5) - 2) * 0.3).toFixed(2)),
+          rvol: Number((0.9 + (idx % 4) * 0.45).toFixed(2)),
+          chop_14: 44 + (idx % 5) * 4,
+          orb_status: idx % 3 === 0 ? 'ABOVE_ORH' : idx % 3 === 1 ? 'BELOW_ORL' : 'INSIDE',
+          bias: idx % 3 === 0 ? 'BULL' : idx % 3 === 1 ? 'BEAR' : 'NEUTRAL',
+          strength_score: Math.max(25, 86 - idx * 3),
+          has_position: false,
+          signal: null,
+        })),
+      };
+    }
+    return requestJson<WatchlistResponse>('/api/watchlist/ranked');
+  },
+
+  /** POST /api/backtest/run — run walk-forward out-of-sample backtest and record acceptance */
+  async runBacktest(
+    payload: BacktestRunPayload,
+    demoMode = false
+  ): Promise<BacktestRunResponse> {
+    if (demoMode) {
+      return {
+        ok: false,
+        dataset: payload.dataset || 'nifty50_oct19',
+        symbols_count: 0,
+        error: 'Exit Demo Mode to run a live walk-forward backtest against the backend.',
+      };
+    }
+    return requestJson<BacktestRunResponse>('/api/backtest/run', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  /** GET /api/history/status — inspect local multi-year Fyers candle store */
+  async getHistoryStatus(interval = '5m', demoMode = false): Promise<HistoryStatusResponse> {
+    if (demoMode) {
+      return {
+        ok: true,
+        interval,
+        dir: 'trader-in/history',
+        symbols_count: 0,
+        total_bytes: 0,
+        total_mb: 0,
+        total_candles: 0,
+      };
+    }
+    return requestJson<HistoryStatusResponse>(
+      `/api/history/status?interval=${encodeURIComponent(interval)}`
+    );
+  },
+
+  /** GET /api/premarket/morning-prep — 9:15 AM top sectors + top 8 in-play momentum stocks */
+  async getMorningPrep(force = false, demoMode = false): Promise<MorningPrepResponse> {
+    if (demoMode) {
+      return { ok: true, mode: 'demo', sectors: [], in_play: [] };
+    }
+    return requestJson<MorningPrepResponse>(
+      `/api/premarket/morning-prep${force ? '?force=true' : ''}`
+    );
+  },
+
+  /** GET /api/scanner/footprints — 1-minute institutional volume surge detector */
+  async getOneMinFootprints(force = false, demoMode = false): Promise<OneMinFootprintResponse> {
+    if (demoMode) {
+      return { ok: true, mode: 'demo', scanned: 0, hits: [] };
+    }
+    return requestJson<OneMinFootprintResponse>(
+      `/api/scanner/footprints${force ? '?force=true' : ''}`
+    );
+  },
+
+  /** POST /api/paper/simulate-entry — one-click paper entry from Validator (blocked in kite_live) */
+  async simulatePaperEntry(
+    payload: PaperSimulateEntryPayload,
+    demoMode = false
+  ): Promise<PaperSimulateEntryResponse> {
+    if (demoMode) {
+      return {
+        ok: false,
+        error: 'Exit Demo Mode to submit a simulated paper entry to the backend.',
+      };
+    }
+    return requestJson<PaperSimulateEntryResponse>('/api/paper/simulate-entry', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  /** POST /api/backtest/tune — natural-language / structured rule lab + DSR & 2x cost stress */
+  async tuneBacktest(
+    payload: BacktestTunePayload,
+    demoMode = false
+  ): Promise<BacktestTuneResponse> {
+    if (demoMode) {
+      return {
+        ok: false,
+        dataset: payload.dataset || 'nifty50_oct19',
+        symbols_count: 0,
+        error: 'Exit Demo Mode to run the Rule Lab against the backend.',
+      };
+    }
+    return requestJson<BacktestTuneResponse>('/api/backtest/tune', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   },
 
   /** GET /api/settings — masked integrations & trading config */

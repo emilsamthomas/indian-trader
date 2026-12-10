@@ -30,18 +30,25 @@ import {
   exchangeFyersAuthCode,
   fetchFyersQuotes,
   fetchKitePositionsAndMargins,
+  getLocalHistorySummary,
   getOfflineReliance60d,
   getUnifiedCandles,
+  loadLocalHistoryCandles,
   loadOfflineBundle,
 } from './server/providers.mjs';
 import { buildPremarketBriefing, validateTradeSetup } from './server/quantValidator.mjs';
+import { sizeAndValidateSignal } from './server/riskController.mjs';
 import { ALL_STRATEGIES, runWalkforwardBacktest } from './server/strategyEngine.mjs';
 import {
+  buildMorningPrepWatchlist,
+  buildRankedWatchlist,
   buildTradePipeline,
   fetchSymbolIntel,
   getMarketClock,
   scanMarketOrb,
+  scanOneMinFootprints,
 } from './server/tradePipeline.mjs';
+import { deflatedSharpeRatio } from './server/validationStats.mjs';
 import { testZeroIpTunnel } from './server/zeroIpProxy.mjs';
 import { getClosedTrades } from './server/stateStore.mjs';
 import { nowIstParts } from './server/configStore.mjs';
@@ -234,6 +241,186 @@ app.get('/api/scanner/orb', async (req, res) => {
     res.json(result);
   } catch (err) {
     res.status(500).json({ hits: [], error: err.message });
+  }
+});
+
+app.get('/api/watchlist/ranked', async (req, res) => {
+  try {
+    const mode = req.query.mode ? String(req.query.mode) : null;
+    const replayClock = req.query.replay_clock ? String(req.query.replay_clock) : null;
+    const result = await buildRankedWatchlist({
+      mode,
+      replayClock,
+      latestSignals: autopilotDaemon.state.latest_signals || [],
+      openPositions: autopilotDaemon.state.day_state?.open_positions || {},
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ ok: false, items: [], error: err.message });
+  }
+});
+
+app.get('/api/history/status', (req, res) => {
+  try {
+    const interval = req.query.interval ? String(req.query.interval) : '5m';
+    const summary = getLocalHistorySummary(interval);
+    res.json({
+      ok: true,
+      interval,
+      symbols_count: Number(summary.symbols || 0),
+      ...summary,
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.get('/api/premarket/morning-prep', async (req, res) => {
+  try {
+    const mode = req.query.mode ? String(req.query.mode) : null;
+    const force = String(req.query.force || 'false').toLowerCase() === 'true';
+    const raw = await buildMorningPrepWatchlist({ mode, force });
+    const sectors = (raw.top_sectors || raw.sectors || []).map((s) => ({
+      sector: s.sector,
+      avg_return_pct: Number(s.avg_2d_pct ?? s.avg_return_pct ?? 0),
+      count: Number(s.count ?? 0),
+    }));
+    const inPlay = (raw.in_play || []).map((item) => ({
+      ...item,
+      two_day_return_pct: Number(item.two_day_ret_pct ?? item.two_day_return_pct ?? 0),
+      iep_gap_pct: Number(item.preopen_gap_pct ?? item.iep_gap_pct ?? 0),
+      direction:
+        item.direction ||
+        (item.bias === 'BEAR' ? 'SHORT' : item.bias === 'BULL' ? 'LONG' : 'LONG'),
+      prep_score: Number(item.momentum_score ?? item.prep_score ?? 0),
+    }));
+    res.json({
+      ...raw,
+      sectors,
+      in_play: inPlay,
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, in_play: [], sectors: [], error: err.message });
+  }
+});
+
+app.get('/api/scanner/footprints', async (req, res) => {
+  try {
+    const mode = req.query.mode ? String(req.query.mode) : null;
+    const force = String(req.query.force || 'false').toLowerCase() === 'true';
+    const result = await scanOneMinFootprints({ mode, force });
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ ok: false, hits: [], error: err.message });
+  }
+});
+
+app.post('/api/paper/simulate-entry', async (req, res) => {
+  try {
+    const execMode = autopilotDaemon.state.execution_mode;
+    if (execMode === 'kite_live') {
+      return res.status(403).json({
+        ok: false,
+        error: 'Manual one-click entry is strictly paper-only and blocked in KITE LIVE mode.',
+      });
+    }
+
+    const b = req.body || {};
+    const sym = String(b.symbol || '').trim().toUpperCase();
+    if (!sym) {
+      return res.status(400).json({ ok: false, error: 'symbol is required.' });
+    }
+
+    const side = String(b.side || 'LONG').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG';
+    const validation = await validateTradeSetup({ symbol: sym, interval: '5m' });
+    if (!validation.ok) {
+      return res.status(404).json({ ok: false, error: validation.error || 'Could not load symbol levels.' });
+    }
+
+    const ltp = Number(b.entry_price ?? validation.last_price ?? 0);
+    if (!Number.isFinite(ltp) || ltp <= 0) {
+      return res.status(400).json({ ok: false, error: 'Invalid entry price.' });
+    }
+
+    const orh = Number(validation.levels?.or_high ?? 0);
+    const orl = Number(validation.levels?.or_low ?? 0);
+    const atr = Math.max(ltp * 0.004, Math.abs(orh - orl) * 0.5 || ltp * 0.006);
+
+    const rawStop = Number.isFinite(Number(b.stop_loss)) && Number(b.stop_loss) > 0
+      ? Number(b.stop_loss)
+      : side === 'LONG'
+        ? Math.min(orl > 0 && orl < ltp ? orl : ltp - atr, ltp - ltp * 0.003)
+        : Math.max(orh > 0 && orh > ltp ? orh : ltp + atr, ltp + ltp * 0.003);
+
+    const riskDist = Math.abs(ltp - rawStop);
+    const rawTarget = Number.isFinite(Number(b.target)) && Number(b.target) > 0
+      ? Number(b.target)
+      : side === 'LONG'
+        ? ltp + riskDist * 2.2
+        : ltp - riskDist * 2.2;
+
+    const now = nowIstParts();
+    // Allow paper simulation during or after hours by using a valid trading-window clock if user opts in
+    const effectiveClock =
+      b.ignore_session_window !== false && (now.hhmm < '09:30' || now.hhmm > '13:30')
+        ? '10:15'
+        : now.hhmm;
+
+    const sized = sizeAndValidateSignal({
+      symbol: sym,
+      side,
+      entryPrice: ltp,
+      rawStop,
+      rawTarget,
+      cas: true,
+      riskProfile: autopilotDaemon.state.risk_profile,
+      dayState: autopilotDaemon.state.day_state,
+      nowHhmm: effectiveClock,
+    });
+
+    if (!sized.approved) {
+      return res.status(409).json({
+        ok: false,
+        error: sized.reasons_blocked?.join(' ') || 'Blocked by risk controller.',
+        sizing: sized,
+      });
+    }
+
+    const position = {
+      ...sized,
+      opened_in_mode: execMode || 'live_paper',
+      protection: 'PAPER_SIM',
+      entry: sized.entry,
+      last_price: sized.entry,
+      current_stop: sized.stop,
+      be_locked: false,
+      strategy: String(b.strategy || 'MANUAL_VALIDATOR'),
+      score: Number(validation.score ?? 80),
+      rationale: String(b.rationale || `One-click Validator paper ${side} entry`),
+      entry_time: now.hhmm,
+      unrealized_pnl_inr: -sized.charges_inr,
+      kite_entry_order_id: null,
+      kite_sl_order_id: null,
+    };
+
+    autopilotDaemon.state.day_state.open_positions[sym] = position;
+    autopilotDaemon.state.day_state.trades_taken =
+      Number(autopilotDaemon.state.day_state.trades_taken || 0) + 1;
+    if (typeof autopilotDaemon.logEvent === 'function') {
+      autopilotDaemon.logEvent(
+        'ENTRY',
+        `PAPER SIM ${side} ${sized.qty} ${sym} @ ₹${sized.entry.toFixed(2)} | SL ₹${sized.stop.toFixed(2)} | TGT ₹${sized.target.toFixed(2)} | Net R:R ${sized.net_rr.toFixed(2)}`
+      );
+    }
+    autopilotDaemon.save();
+
+    return res.json({
+      ok: true,
+      position,
+      state: autopilotDaemon.getPublicState(),
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
   }
 });
 
@@ -454,49 +641,106 @@ app.post('/api/autopilot/reset-day', (_req, res) => {
   }
 });
 
+async function loadDatasetCandles(dataset, maxDays = 1095) {
+  const bundle = loadOfflineBundle();
+  const symbolCandles = {};
+
+  if (dataset === 'fyers_history') {
+    const local = loadLocalHistoryCandles('5m', 50, maxDays);
+    for (const [sym, candles] of Object.entries(local)) {
+      if (candles.length >= 20) symbolCandles[sym] = candles;
+    }
+  } else if (dataset === 'reliance_60d') {
+    const rel = getOfflineReliance60d();
+    if (rel?.candles?.length) symbolCandles.RELIANCE = rel.candles;
+  } else if (dataset === 'nifty50_oct19') {
+    for (const sym of LIQUID_UNIVERSE) {
+      if (bundle[sym]?.candles?.length) symbolCandles[sym] = bundle[sym].candles;
+    }
+  } else {
+    const topSyms = LIQUID_UNIVERSE.slice(0, 12);
+    const settled = await Promise.allSettled(
+      topSyms.map(async (s) => {
+        const doc = await getUnifiedCandles(s, '5m', 'live');
+        return [s, doc.candles || []];
+      })
+    );
+    for (const item of settled) {
+      if (item.status === 'fulfilled' && item.value[1].length >= 20) {
+        symbolCandles[item.value[0]] = item.value[1];
+      }
+    }
+    if (!Object.keys(symbolCandles).length) {
+      for (const sym of LIQUID_UNIVERSE.slice(0, 12)) {
+        if (bundle[sym]?.candles?.length) symbolCandles[sym] = bundle[sym].candles;
+      }
+    }
+  }
+  return symbolCandles;
+}
+
+function parseRulePrompt(promptText = '') {
+  const text = String(promptText || '').toLowerCase();
+  const parsed = {};
+  const rrMatch = text.match(/(?:rr|r:r|risk[\s-]?reward|min[\s_-]?rr)\s*(?:>=|=|:|to|of)?\s*(\d+(?:\.\d+)?)/i);
+  if (rrMatch) parsed.min_net_rr = Math.min(3.5, Math.max(1.45, Number(rrMatch[1])));
+
+  const chargeMatch = text.match(/(?:charge|fee|cost)[\s\w-]{0,16}(?:<=|<|=|:|cap|max)?\s*(\d+(?:\.\d+)?)\s*%/i);
+  if (chargeMatch) parsed.max_charge_to_risk_pct = Math.min(20, Math.max(5, Number(chargeMatch[1])));
+
+  const riskMatch = text.match(/risk\s*(?:per\s*trade)?\s*(?:=|to|of)?\s*(\d+(?:\.\d+)?)\s*%/i);
+  if (riskMatch) parsed.risk_per_trade_pct = Math.min(2.0, Math.max(0.25, Number(riskMatch[1])));
+
+  const capMatch = text.match(/(?:capital|account|budget)\s*(?:=|of|is)?\s*₹?\s*(\d{4,7})/i);
+  if (capMatch) parsed.capital_inr = Number(capMatch[1]);
+
+  const strategies = [];
+  if (/\borb\b/i.test(text)) strategies.push('ORB_REGIME');
+  if (/\bpullback\b|\bsmc\b/i.test(text)) strategies.push('VWAP_SMC_PULLBACK');
+  if (/\breversion\b|\bband\b/i.test(text)) strategies.push('VWAP_BAND_REVERSION');
+  if (/\bsqueeze\b|\bclimax\b/i.test(text)) strategies.push('SQUEEZE_CLIMAX');
+  if (/\brs[_\s-]?leader\b|\beod\b|\bleader\b/i.test(text)) strategies.push('RS_LEADER_EOD');
+  if (strategies.length) parsed.enabled_strategies = strategies;
+  if (/zero[\s-]?brok|0[\s-]?brok|stt[\s-]?only/i.test(text)) parsed.zero_brokerage = true;
+
+  return parsed;
+}
+
 app.post('/api/backtest/run', async (req, res) => {
   try {
     const b = req.body || {};
     const dataset = b.dataset || 'live_recent';
-    const bundle = loadOfflineBundle();
-    const symbolCandles = {};
+    const maxDays = Number(b.max_days ?? 1095);
+    const symbolCandles = await loadDatasetCandles(dataset, maxDays);
 
-    if (dataset === 'reliance_60d') {
-      const rel = getOfflineReliance60d();
-      if (rel?.candles?.length) symbolCandles.RELIANCE = rel.candles;
-    } else if (dataset === 'nifty50_oct19') {
-      for (const sym of LIQUID_UNIVERSE) {
-        if (bundle[sym]?.candles?.length) symbolCandles[sym] = bundle[sym].candles;
-      }
-    } else {
-      const topSyms = LIQUID_UNIVERSE.slice(0, 12);
-      const settled = await Promise.allSettled(
-        topSyms.map(async (s) => {
-          const doc = await getUnifiedCandles(s, '5m', 'live');
-          return [s, doc.candles || []];
-        })
-      );
-      for (const item of settled) {
-        if (item.status === 'fulfilled' && item.value[1].length >= 20) {
-          symbolCandles[item.value[0]] = item.value[1];
-        }
-      }
-      if (!Object.keys(symbolCandles).length) {
-        for (const sym of LIQUID_UNIVERSE.slice(0, 12)) {
-          if (bundle[sym]?.candles?.length) symbolCandles[sym] = bundle[sym].candles;
-        }
-      }
+    if (!Object.keys(symbolCandles).length) {
+      return res.status(404).json({
+        ok: false,
+        error:
+          dataset === 'fyers_history'
+            ? 'No local Fyers multi-year history downloaded yet. Run scripts/fetch-history.mjs first.'
+            : `No candles available for dataset '${dataset}'.`,
+      });
     }
+
+    const activeProfile = autopilotDaemon.state.risk_profile || {};
+    const enabledForRun =
+      Array.isArray(b.enabled_strategies) && b.enabled_strategies.length
+        ? b.enabled_strategies
+        : autopilotDaemon.state.enabled_strategies?.length
+          ? autopilotDaemon.state.enabled_strategies
+          : ALL_STRATEGIES;
 
     const report = runWalkforwardBacktest({
       symbolCandles,
       riskProfile: {
-        capital_inr: Number(b.capital_inr ?? 30000),
-        max_leverage: Number(b.max_leverage ?? 2.0),
-        risk_per_trade_pct: Number(b.risk_per_trade_pct ?? 1.0),
-        daily_loss_limit_pct: Number(b.daily_loss_limit_pct ?? 2.0),
+        ...activeProfile,
+        capital_inr: Number(b.capital_inr ?? activeProfile.capital_inr ?? 30000),
+        max_leverage: Number(b.max_leverage ?? activeProfile.max_leverage ?? 2.0),
+        risk_per_trade_pct: Number(b.risk_per_trade_pct ?? activeProfile.risk_per_trade_pct ?? 1.0),
+        daily_loss_limit_pct: Number(b.daily_loss_limit_pct ?? activeProfile.daily_loss_limit_pct ?? 2.0),
       },
-      enabledStrategies: ALL_STRATEGIES,
+      enabledStrategies: enabledForRun,
       compact: true,
     });
     autopilotDaemon.recordStrategyAcceptance(dataset, report);
@@ -506,6 +750,121 @@ app.post('/api/backtest/run', async (req, res) => {
       dataset,
       symbols_count: Object.keys(symbolCandles).length,
       report,
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post('/api/backtest/tune', async (req, res) => {
+  try {
+    const b = req.body || {};
+    const dataset = b.dataset || 'nifty50_oct19';
+    const maxDays = Number(b.max_days ?? 1095);
+    const symbolCandles = await loadDatasetCandles(dataset, maxDays);
+
+    if (!Object.keys(symbolCandles).length) {
+      return res.status(404).json({
+        ok: false,
+        error:
+          dataset === 'fyers_history'
+            ? 'No local Fyers history found. Download history first or choose nifty50_oct19.'
+            : `No candles available for dataset '${dataset}'.`,
+      });
+    }
+
+    const nlParsed = parseRulePrompt(b.rule_prompt || '');
+    const activeProfile = autopilotDaemon.state.risk_profile || {};
+    const riskProfile = {
+      ...activeProfile,
+      capital_inr: Number(b.capital_inr ?? nlParsed.capital_inr ?? activeProfile.capital_inr ?? 30000),
+      max_leverage: Number(b.max_leverage ?? activeProfile.max_leverage ?? 2.0),
+      risk_per_trade_pct: Number(
+        b.risk_per_trade_pct ?? nlParsed.risk_per_trade_pct ?? activeProfile.risk_per_trade_pct ?? 1.0
+      ),
+      daily_loss_limit_pct: Number(b.daily_loss_limit_pct ?? activeProfile.daily_loss_limit_pct ?? 2.0),
+      min_net_rr: Number(b.min_net_rr ?? nlParsed.min_net_rr ?? activeProfile.min_net_rr ?? 1.65),
+      max_charge_to_risk_pct: Number(
+        b.max_charge_to_risk_pct ??
+          nlParsed.max_charge_to_risk_pct ??
+          activeProfile.max_charge_to_risk_pct ??
+          17.5
+      ),
+    };
+
+    const enabledForRun =
+      Array.isArray(b.enabled_strategies) && b.enabled_strategies.length
+        ? b.enabled_strategies
+        : nlParsed.enabled_strategies?.length
+          ? nlParsed.enabled_strategies
+          : autopilotDaemon.state.enabled_strategies?.length
+            ? autopilotDaemon.state.enabled_strategies
+            : ALL_STRATEGIES;
+
+    const zeroBrokerage = Boolean(b.zero_brokerage ?? nlParsed.zero_brokerage ?? false);
+
+    const baseline = runWalkforwardBacktest({
+      symbolCandles,
+      riskProfile,
+      enabledStrategies: enabledForRun,
+      costMultiplier: 1.0,
+      zeroBrokerage,
+      compact: true,
+    });
+
+    const stressed2x = runWalkforwardBacktest({
+      symbolCandles,
+      riskProfile,
+      enabledStrategies: enabledForRun,
+      costMultiplier: 2.0,
+      zeroBrokerage,
+      compact: true,
+    });
+
+    const baseAgg = baseline.aggregate_acceptance || {};
+    const stressAgg = stressed2x.aggregate_acceptance || {};
+    const oosTrades = Number(baseAgg.trades || 0);
+    const oosSharpe = Number(baseAgg.trade_sharpe || 0);
+    const trials = Math.max(4, Number(b.trials ?? 12));
+    const dsr = deflatedSharpeRatio({
+      sr: oosSharpe,
+      trades: oosTrades,
+      trials,
+      skew: 0,
+      kurtosis: 3,
+    });
+
+    res.json({
+      ok: true,
+      dataset,
+      symbols_count: Object.keys(symbolCandles).length,
+      parsed_overrides: nlParsed,
+      applied_profile: {
+        capital_inr: riskProfile.capital_inr,
+        risk_per_trade_pct: riskProfile.risk_per_trade_pct,
+        min_net_rr: riskProfile.min_net_rr,
+        max_charge_to_risk_pct: riskProfile.max_charge_to_risk_pct,
+        enabled_strategies: enabledForRun,
+      },
+      baseline_oos: {
+        trades: oosTrades,
+        win_rate_pct: Number(baseline.win_rate_pct || 0),
+        expectancy_r: Number(baseAgg.expectancy_net_r || 0),
+        sharpe: oosSharpe,
+        net_pnl_inr: Number(baseline.net_pnl_inr || 0),
+      },
+      stress_2x_oos: {
+        trades: Number(stressAgg.trades || 0),
+        win_rate_pct: Number(stressed2x.win_rate_pct || 0),
+        expectancy_r: Number(stressAgg.expectancy_net_r || 0),
+        sharpe: Number(stressAgg.trade_sharpe || 0),
+        net_pnl_inr: Number(stressed2x.net_pnl_inr || 0),
+      },
+      dsr: {
+        ...dsr,
+        pass: dsr.dsr >= 0.95 && Number(stressAgg.expectancy_net_r ?? -1) > 0,
+      },
+      acceptance: baseline.aggregate_acceptance,
     });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });

@@ -16,7 +16,15 @@ import {
   nowIstParts,
   updatePortfolio,
 } from './configStore.mjs';
-import { getOfflineReliance60d, getReplayCandles, loadOfflineBundle } from './providers.mjs';
+import {
+  fetchNsePreopenLive,
+  getOfflineReliance60d,
+  getReplayCandles,
+  getUnifiedCandles,
+  inferPrevClose,
+  loadOfflineBundle,
+} from './providers.mjs';
+import { computeAtrAndChoppiness } from './quantValidator.mjs';
 import {
   computeZerodhaMisCharges,
   nseTickSize,
@@ -142,6 +150,414 @@ export function scanMarketOrb({
     scanned: Object.keys(meta).length,
     hits: hits.slice(0, 20),
   };
+}
+
+let watchlistCache = { key: '', at: 0, items: [] };
+
+export async function buildRankedWatchlist({
+  mode = null,
+  replayClock = null,
+  latestSignals = [],
+  openPositions = {},
+  symbols = null,
+} = {}) {
+  const integ = getIntegrations(false);
+  const activeMode = mode || integ.mode || 'live';
+  const clock = replayClock || integ.replay_clock || '2026-10-19 10:15';
+  const meta = loadNiftyMetadata();
+
+  const targetSymbols = Array.isArray(symbols) && symbols.length
+    ? symbols
+    : Object.entries(meta)
+        .filter(([, info]) => info.nifty50)
+        .map(([sym]) => sym)
+        .slice(0, 24);
+
+  const signalBySym = new Map();
+  for (const sig of latestSignals || []) {
+    const sym = String(sig.symbol || '').toUpperCase();
+    const prev = signalBySym.get(sym);
+    if (!prev || Number(sig.score || 0) > Number(prev.score || 0)) {
+      signalBySym.set(sym, sig);
+    }
+  }
+
+  const posSet = new Set(Object.keys(openPositions || {}).map((s) => s.toUpperCase()));
+  const cacheKey = `${activeMode}:${clock}:${targetSymbols.join(',')}`;
+  const now = Date.now();
+
+  let rawItems = [];
+  if (watchlistCache.key === cacheKey && now - watchlistCache.at < 55000 && watchlistCache.items.length) {
+    rawItems = watchlistCache.items;
+  } else {
+    // Batch requests (4 at a time with 350ms pause) to stay safely under Fyers API v3's 10 req/s rate limit
+    const batchSize = activeMode === 'replay' ? 24 : 4;
+    const settled = [];
+    for (let i = 0; i < targetSymbols.length; i += batchSize) {
+      const chunk = targetSymbols.slice(i, i + batchSize);
+      const chunkResults = await Promise.allSettled(
+        chunk.map(async (sym) => {
+          const info = meta[sym] || { name: sym, industry: 'NSE Equity', nifty50: true, cas: true };
+          const doc = await getUnifiedCandles(sym, '5m', activeMode, clock);
+          const candles = doc?.candles || [];
+          if (candles.length < 4) return null;
+
+          const latestDay = candles[candles.length - 1].ist.slice(0, 10);
+          const todayBars = candles.filter((c) => c.ist.slice(0, 10) === latestDay);
+          if (todayBars.length < 2) return null;
+
+          let cumPv = 0;
+          let cumV = 0;
+          for (const c of todayBars) {
+            const tp = (c.high + c.low + c.close) / 3.0;
+            const v = Math.max(Number(c.volume || 0), 1);
+            cumPv += tp * v;
+            cumV += v;
+          }
+          const latest = todayBars[todayBars.length - 1];
+          const vwap = cumV > 0 ? cumPv / cumV : latest.close;
+          const prevClose = inferPrevClose(candles, info.prev_close ?? null) || todayBars[0].open;
+          const dayChangePct = prevClose > 0 ? ((latest.close - prevClose) / prevClose) * 100.0 : 0.0;
+          const vwapDistPct = vwap > 0 ? ((latest.close - vwap) / vwap) * 100.0 : 0.0;
+
+          let orBars = todayBars.filter((c) => {
+            const hm = c.ist.slice(11, 16);
+            return hm >= '09:15' && hm < '09:30';
+          });
+          if (!orBars.length) orBars = todayBars.slice(0, 3);
+          const orHigh = Math.max(...orBars.map((c) => c.high));
+          const orLow = Math.min(...orBars.map((c) => c.low));
+          const orbStatus =
+            latest.close > orHigh ? 'ABOVE_ORH' : latest.close < orLow ? 'BELOW_ORL' : 'INSIDE';
+
+          // Use the latest bar with non-zero volume (Yahoo post-close bars sometimes report volume=0)
+          const volBar =
+            Number(latest.volume || 0) > 0
+              ? latest
+              : [...todayBars].reverse().find((c) => Number(c.volume || 0) > 0) || latest;
+          const nonOpenVols = candles
+            .slice(0, -1)
+            .filter((c) => c.ist.slice(11, 16) !== '09:15' && Number(c.volume || 0) > 0)
+            .map((c) => Number(c.volume || 0));
+          const baseVols = nonOpenVols.slice(-18);
+          const avgVol = baseVols.length
+            ? baseVols.reduce((a, b) => a + b, 0) / baseVols.length
+            : Math.max(Number(volBar.volume || 0), 1);
+          const rvol = roundNum(Number(volBar.volume || 0) / Math.max(avgVol, 1), 2);
+
+          const [, rawChop] = computeAtrAndChoppiness(candles.slice(-20), 14);
+          const chop = rawChop !== null ? roundNum(rawChop, 1) : 50.0;
+
+          // Composite Intraday Strength Score (0–100)
+          const rvolPts = Math.min(30, Math.max(0, (rvol - 0.6) * 18));
+          const trendPts = Math.min(25, Math.max(0, (68 - chop) * 0.9));
+          const movePts = Math.min(20, Math.abs(dayChangePct) * 8);
+          const vwapPts = Math.min(10, Math.abs(vwapDistPct) * 8);
+          const orbPts = orbStatus === 'INSIDE' ? 0 : 15;
+          const baseStrength = Math.round(
+            Math.max(5, Math.min(100, rvolPts + trendPts + movePts + vwapPts + orbPts))
+          );
+
+          const bias =
+            orbStatus === 'ABOVE_ORH' && vwapDistPct >= 0
+              ? 'BULL'
+              : orbStatus === 'BELOW_ORL' && vwapDistPct <= 0
+                ? 'BEAR'
+                : dayChangePct > 0.35 && vwapDistPct > 0
+                  ? 'BULL'
+                  : dayChangePct < -0.35 && vwapDistPct < 0
+                    ? 'BEAR'
+                    : 'NEUTRAL';
+
+          return {
+            symbol: sym,
+            name: info.name || sym,
+            industry: info.industry || 'NSE Equity',
+            nifty50: Boolean(info.nifty50),
+            cas: Boolean(info.cas),
+            ltp: roundNum(latest.close, 2),
+            prev_close: roundNum(prevClose, 2),
+            day_change_pct: roundNum(dayChangePct, 2),
+            vwap: roundNum(vwap, 2),
+            vwap_dist_pct: roundNum(vwapDistPct, 2),
+            rvol,
+            chop_14: chop,
+            orb_status: orbStatus,
+            bias,
+            strength_score: baseStrength,
+            source: doc?.source || activeMode,
+          };
+        })
+      );
+      settled.push(...chunkResults);
+      if (activeMode !== 'replay' && i + batchSize < targetSymbols.length) {
+        await new Promise((resolve) => setTimeout(resolve, 350));
+      }
+    }
+
+    rawItems = settled
+      .filter((r) => r.status === 'fulfilled' && r.value !== null)
+      .map((r) => r.value);
+
+    if (rawItems.length) {
+      watchlistCache = { key: cacheKey, at: now, items: rawItems };
+    }
+  }
+
+  const enriched = rawItems.map((item) => {
+    const sig = signalBySym.get(item.symbol) || null;
+    const hasPos = posSet.has(item.symbol);
+    const boostedStrength = sig
+      ? Math.min(100, Math.max(item.strength_score, Math.round(Number(sig.score || 0))))
+      : item.strength_score;
+    return {
+      ...item,
+      strength_score: boostedStrength,
+      has_position: hasPos,
+      signal: sig
+        ? {
+            side: sig.side,
+            strategy: sig.strategy,
+            score: sig.score,
+          }
+        : null,
+    };
+  });
+
+  enriched.sort((a, b) => {
+    if (a.has_position !== b.has_position) return a.has_position ? -1 : 1;
+    if (b.strength_score !== a.strength_score) return b.strength_score - a.strength_score;
+    return b.rvol - a.rvol;
+  });
+
+  return {
+    ok: true,
+    mode: activeMode,
+    count: enriched.length,
+    updated_at: new Date().toISOString(),
+    items: enriched,
+  };
+}
+
+let footprintsCache = { key: '', at: 0, hits: [] };
+
+export async function scanOneMinFootprints({
+  mode = null,
+  replayClock = null,
+  symbols = null,
+} = {}) {
+  const integ = getIntegrations(false);
+  const activeMode = mode || integ.mode || 'live';
+  const clock = replayClock || integ.replay_clock || '2026-10-19 10:15';
+  const meta = loadNiftyMetadata();
+
+  const targetSymbols = Array.isArray(symbols) && symbols.length
+    ? symbols.slice(0, 12)
+    : Object.entries(meta)
+        .filter(([, info]) => info.nifty50)
+        .map(([sym]) => sym)
+        .slice(0, 12);
+
+  const cacheKey = `${activeMode}:${clock}:${targetSymbols.join(',')}`;
+  const now = Date.now();
+  if (footprintsCache.key === cacheKey && now - footprintsCache.at < 30000) {
+    return { ok: true, mode: activeMode, count: footprintsCache.hits.length, hits: footprintsCache.hits };
+  }
+
+  const hits = [];
+  const batchSize = activeMode === 'replay' ? 12 : 4;
+  for (let i = 0; i < targetSymbols.length; i += batchSize) {
+    const chunk = targetSymbols.slice(i, i + batchSize);
+    const settled = await Promise.allSettled(
+      chunk.map(async (sym) => {
+        const doc = await getUnifiedCandles(sym, '1m', activeMode, clock);
+        const candles = doc?.candles || [];
+        if (candles.length < 22) return null;
+        const latestDay = candles[candles.length - 1].ist.slice(0, 10);
+        const todayBars = candles.filter((c) => c.ist.slice(0, 10) === latestDay);
+        if (todayBars.length < 15) return null;
+
+        const latest =
+          Number(todayBars[todayBars.length - 1].volume || 0) > 0
+            ? todayBars[todayBars.length - 1]
+            : [...todayBars].reverse().find((c) => Number(c.volume || 0) > 0) || todayBars[todayBars.length - 1];
+
+        const baseVols = candles
+          .slice(-22, -1)
+          .filter((c) => Number(c.volume || 0) > 0)
+          .map((c) => Number(c.volume || 0));
+        const avgVol = baseVols.length ? baseVols.reduce((a, b) => a + b, 0) / baseVols.length : 1;
+        const rvol1m = roundNum(Number(latest.volume || 0) / Math.max(avgVol, 1), 2);
+        if (rvol1m < 1.6) return null;
+
+        let cumPv = 0;
+        let cumV = 0;
+        for (const c of todayBars) {
+          const tp = (c.high + c.low + c.close) / 3.0;
+          const v = Math.max(Number(c.volume || 0), 1);
+          cumPv += tp * v;
+          cumV += v;
+        }
+        const vwap = cumV > 0 ? cumPv / cumV : latest.close;
+        const orBars = todayBars.slice(0, 15);
+        const orHigh = Math.max(...orBars.map((c) => c.high));
+        const orLow = Math.min(...orBars.map((c) => c.low));
+
+        const direction = latest.close >= latest.open ? 'BULL' : 'BEAR';
+        const triggerLevel =
+          latest.close > orHigh
+            ? 'ORH Breakout'
+            : latest.close < orLow
+              ? 'ORL Breakdown'
+              : Math.abs(latest.close - vwap) / Math.max(vwap, 1) < 0.0025
+                ? 'VWAP Test'
+                : direction === 'BULL'
+                  ? 'Buy Surge'
+                  : 'Sell Surge';
+
+        return {
+          symbol: sym,
+          ltp: roundNum(latest.close, 2),
+          rvol_1m: rvol1m,
+          surge: rvol1m >= 2.0,
+          direction,
+          trigger_level: triggerLevel,
+          time_ist: latest.ist.slice(11, 16),
+          source: doc?.source || activeMode,
+        };
+      })
+    );
+    for (const r of settled) {
+      if (r.status === 'fulfilled' && r.value) hits.push(r.value);
+    }
+    if (activeMode !== 'replay' && i + batchSize < targetSymbols.length) {
+      await new Promise((r) => setTimeout(r, 300));
+    }
+  }
+
+  hits.sort((a, b) => b.rvol_1m - a.rvol_1m);
+  footprintsCache = { key: cacheKey, at: now, hits };
+  return { ok: true, mode: activeMode, count: hits.length, hits };
+}
+
+let morningPrepCache = { key: '', at: 0, payload: null };
+
+export async function buildMorningPrepWatchlist({ mode = null, replayClock = null } = {}) {
+  const integ = getIntegrations(false);
+  const activeMode = mode || integ.mode || 'live';
+  const clock = replayClock || integ.replay_clock || '2026-10-19 10:15';
+  const cacheKey = `${activeMode}:${clock}`;
+  const now = Date.now();
+  if (morningPrepCache.key === cacheKey && now - morningPrepCache.at < 120000 && morningPrepCache.payload) {
+    return morningPrepCache.payload;
+  }
+
+  const meta = loadNiftyMetadata();
+  const topSyms = Object.entries(meta)
+    .filter(([, info]) => info.nifty50)
+    .map(([sym]) => sym)
+    .slice(0, 16);
+
+  const preopenMap = new Map();
+  if (activeMode === 'live') {
+    try {
+      const preopen = await fetchNsePreopenLive();
+      for (const row of preopen || []) {
+        const sym = String(row.symbol || '').toUpperCase();
+        if (sym) preopenMap.set(sym, row);
+      }
+    } catch {
+      // ignore preopen fetch errors outside 09:00-09:15 IST
+    }
+  }
+
+  const candidates = [];
+  const batchSize = activeMode === 'replay' ? 16 : 4;
+  for (let i = 0; i < topSyms.length; i += batchSize) {
+    const chunk = topSyms.slice(i, i + batchSize);
+    const settled = await Promise.allSettled(
+      chunk.map(async (sym) => {
+        const info = meta[sym] || { name: sym, industry: 'NSE Equity' };
+        const doc = await getUnifiedCandles(sym, '5m', activeMode, clock);
+        const candles = doc?.candles || [];
+        if (candles.length < 20) return null;
+
+        // Group bars by session date for true 2-day momentum & close location
+        const byDay = new Map();
+        for (const c of candles) {
+          const d = c.ist.slice(0, 10);
+          if (!byDay.has(d)) byDay.set(d, []);
+          byDay.get(d).push(c);
+        }
+        const days = Array.from(byDay.keys()).sort();
+        const recentDays = days.slice(-2);
+        const lastDayBars = byDay.get(recentDays[recentDays.length - 1]) || [];
+        const firstBar = byDay.get(recentDays[0])?.[0] || candles[0];
+        const lastBar = lastDayBars[lastDayBars.length - 1] || candles[candles.length - 1];
+
+        const twoDayRetPct =
+          firstBar.open > 0 ? ((lastBar.close - firstBar.open) / firstBar.open) * 100.0 : 0.0;
+        const dayHigh = Math.max(...lastDayBars.map((c) => c.high));
+        const dayLow = Math.min(...lastDayBars.map((c) => c.low));
+        const closeLocPct =
+          dayHigh > dayLow ? ((lastBar.close - dayLow) / (dayHigh - dayLow)) * 100.0 : 50.0;
+
+        const pre = preopenMap.get(sym);
+        const preopenGapPct = pre && Number.isFinite(Number(pre.pChange)) ? Number(pre.pChange) : null;
+
+        const alignedClose = twoDayRetPct >= 0 ? closeLocPct : 100 - closeLocPct;
+        const momentumScore = Math.round(
+          Math.min(
+            100,
+            Math.max(
+              10,
+              Math.abs(twoDayRetPct) * 18 +
+                alignedClose * 0.45 +
+                (preopenGapPct !== null ? Math.min(20, Math.abs(preopenGapPct) * 10) : 0)
+            )
+          )
+        );
+
+        return {
+          symbol: sym,
+          industry: info.industry || 'NSE Equity',
+          ltp: roundNum(lastBar.close, 2),
+          two_day_ret_pct: roundNum(twoDayRetPct, 2),
+          close_loc_pct: roundNum(closeLocPct, 0),
+          preopen_gap_pct: preopenGapPct !== null ? roundNum(preopenGapPct, 2) : null,
+          bias: twoDayRetPct >= 0 ? 'BULL' : 'BEAR',
+          momentum_score: momentumScore,
+        };
+      })
+    );
+    for (const r of settled) {
+      if (r.status === 'fulfilled' && r.value) candidates.push(r.value);
+    }
+    if (activeMode !== 'replay' && i + batchSize < topSyms.length) {
+      await new Promise((r) => setTimeout(r, 300));
+    }
+  }
+
+  candidates.sort((a, b) => b.momentum_score - a.momentum_score);
+  const sectorScores = new Map();
+  for (const c of candidates) {
+    const prev = sectorScores.get(c.industry) || { sum: 0, count: 0 };
+    sectorScores.set(c.industry, { sum: prev.sum + c.two_day_ret_pct, count: prev.count + 1 });
+  }
+  const topSectors = Array.from(sectorScores.entries())
+    .map(([sector, s]) => ({ sector, avg_2d_pct: roundNum(s.sum / s.count, 2) }))
+    .sort((a, b) => Math.abs(b.avg_2d_pct) - Math.abs(a.avg_2d_pct))
+    .slice(0, 4);
+
+  const payload = {
+    ok: true,
+    mode: activeMode,
+    updated_at: new Date().toISOString(),
+    top_sectors: topSectors,
+    in_play: candidates.slice(0, 8),
+  };
+  morningPrepCache = { key: cacheKey, at: now, payload };
+  return payload;
 }
 
 function runMonteCarloTimeMachine({ symbol, entry, stop, target, flatBy, entryHm, qty, candles }) {

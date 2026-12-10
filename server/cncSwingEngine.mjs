@@ -670,6 +670,11 @@ export function runCncMonthlyMomentumBacktest({
   minBreadthPct = 0,
   rankingMode = 'plain_12m',
   useMarket200DmaCashGate = false,
+  minAdv20Inr = 0,
+  minPriceInr = 0,
+  maxPriceInr = Infinity,
+  assertFullFill = false,
+  holdoutSessions = 0,
   costMultiplier = 1.0,
   symbolCandles = null,
 } = {}) {
@@ -763,6 +768,17 @@ export function runCncMonthlyMomentumBacktest({
       breadthTotal += 1;
       if (cur.bar.close > cur.sma200) breadthAbove200 += 1;
       if (cur.bar.close <= cur.sma200) continue;
+      if (cur.bar.close < minPriceInr || cur.bar.close > maxPriceInr) continue;
+      if (minAdv20Inr > 0) {
+        let sumVal = 0;
+        let vCnt = 0;
+        for (let k = Math.max(0, idx - 19); k <= idx; k += 1) {
+          sumVal += (series[k].bar.close || 0) * (series[k].bar.volume || 0);
+          vCnt += 1;
+        }
+        const adv20 = vCnt > 0 ? sumVal / vCnt : 0;
+        if (adv20 < minAdv20Inr) continue;
+      }
 
       if (rankingMode === 'residual_12_1') {
         const res = computeResidualMomentumScore(series, idx, mktRet, dateToGlobalIdx, lookbackDays, 21);
@@ -839,7 +855,15 @@ export function runCncMonthlyMomentumBacktest({
       const slotsLeft = Math.max(1, toBuy.length - i);
       const alloc = (cash * 0.98) / slotsLeft;
       const qty = Math.floor(alloc / item.price);
-      if (qty <= 0) continue;
+      if (qty <= 0) {
+        if (assertFullFill) {
+          return {
+            ok: false,
+            error: `FULL_FILL_ASSERTION_FAILED on ${today}: ${item.sym} price ₹${item.price.toFixed(2)} exceeds slot allocation ₹${alloc.toFixed(2)} (K=${topK}, capital=₹${capitalInr}).`,
+          };
+        }
+        continue;
+      }
       cash -= qty * item.price;
       holdings.set(item.sym, {
         qty,
@@ -883,6 +907,22 @@ export function runCncMonthlyMomentumBacktest({
   const totalYears = activeDates.length / 252;
   const isYears = splitIdx / 252;
   const oosYears = (activeDates.length - splitIdx) / 252;
+  const holdoutN =
+    Number(holdoutSessions) > 0 && activeDates.length > Number(holdoutSessions) + 20
+      ? Math.floor(Number(holdoutSessions))
+      : 0;
+  const holdoutStart = holdoutN ? activeDates[activeDates.length - holdoutN] : null;
+  const holdoutTrades = holdoutStart
+    ? closedTrades.filter((t) => t.exit_date >= holdoutStart)
+    : [];
+  const holdoutSummary = holdoutN
+    ? {
+        sessions: holdoutN,
+        start_date: holdoutStart,
+        end_date: activeDates[activeDates.length - 1],
+        ...summarizeTrades(holdoutTrades, capitalInr, holdoutN / 252, 3),
+      }
+    : null;
 
   // Compute current top-K portfolio for today with honest integer-share budget accounting
   const slotBudgetInr = roundNum(capitalInr / Math.max(1, topK), 2);
@@ -1002,6 +1042,8 @@ export function runCncMonthlyMomentumBacktest({
     },
     in_sample: summarizeTrades(isTrades, capitalInr, isYears, 3),
     out_of_sample: summarizeTrades(oosTrades, capitalInr, oosYears, 3),
+    ...(holdoutSummary ? { holdout_summary: holdoutSummary } : {}),
+    full_fill_asserted: assertFullFill,
     current_top_picks: selectedPicks,
     recent_trades: closedTrades.slice(-10).reverse(),
   };

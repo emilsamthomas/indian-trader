@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildKiteOrderForm, MARKET_PROTECTION_PCT } from '../server/autopilot.mjs';
+import {
+  buildKiteOrderForm,
+  cancelKiteOrderAndVerify,
+  MARKET_PROTECTION_PCT,
+} from '../server/autopilot.mjs';
 
 const orderDetails = {
   symbol: 'RELIANCE',
@@ -21,4 +25,43 @@ test('Kite MARKET orders include non-zero market protection and SL orders omit i
   assert.equal(Number(marketOrder.get('market_protection')), MARKET_PROTECTION_PCT);
   assert.ok(Number(marketOrder.get('market_protection')) > 0);
   assert.equal(slOrder.has('market_protection'), false);
+});
+
+test('failed stop cancellation retries twice with 300ms backoff and requires CANCELLED status', async () => {
+  const cancelCalls = [];
+  const delays = [];
+  const result = await cancelKiteOrderAndVerify(
+    'stop-1',
+    async (orderId) => {
+      cancelCalls.push(orderId);
+      return { ok: false };
+    },
+    async (orderId) => {
+      assert.equal(orderId, 'stop-1');
+      return { status: 'CANCELLED' };
+    },
+    async (ms) => delays.push(ms)
+  );
+
+  assert.deepEqual(cancelCalls, ['stop-1', 'stop-1', 'stop-1']);
+  assert.deepEqual(delays, [300, 300]);
+  assert.equal(result.ok, true);
+  assert.equal(result.status, 'CANCELLED');
+});
+
+test('successful cancel response does not permit exit until broker confirms cancellation', async () => {
+  let cancelCalls = 0;
+  const result = await cancelKiteOrderAndVerify(
+    'stop-2',
+    async () => {
+      cancelCalls += 1;
+      return { ok: true };
+    },
+    async () => ({ status: 'OPEN' }),
+    async () => assert.fail('successful cancellation should not be retried')
+  );
+
+  assert.equal(cancelCalls, 1);
+  assert.equal(result.ok, false);
+  assert.equal(result.status, 'OPEN');
 });

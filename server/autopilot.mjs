@@ -410,6 +410,23 @@ async function kiteFetchOrderInfo(orderId) {
   return null;
 }
 
+export async function cancelKiteOrderAndVerify(
+  orderId,
+  cancelOrder = kiteCancelOrder,
+  fetchOrderInfo = kiteFetchOrderInfo,
+  wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+) {
+  let cancel = await cancelOrder(orderId);
+  for (let retry = 0; !cancel.ok && retry < 2; retry += 1) {
+    await wait(300);
+    cancel = await cancelOrder(orderId);
+  }
+
+  const orderInfo = await fetchOrderInfo(orderId);
+  const status = String(orderInfo?.status || 'UNKNOWN').toUpperCase();
+  return { ok: status === 'CANCELLED', status, orderInfo };
+}
+
 class AutoPilotDaemon {
   constructor() {
     this.timer = null;
@@ -1201,17 +1218,7 @@ class AutoPilotDaemon {
   }
 
   async cancelOrderAndVerify(orderId) {
-    let status = 'UNKNOWN';
-    let orderInfo = null;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      await kiteCancelOrder(orderId);
-      orderInfo = await kiteFetchOrderInfo(orderId);
-      status = String(orderInfo?.status || 'UNKNOWN').toUpperCase();
-      if (status === 'CANCELLED') return { ok: true, status, orderInfo };
-      if (status === 'COMPLETE') return { ok: false, status, orderInfo };
-      if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 200));
-    }
-    return { ok: false, status, orderInfo };
+    return cancelKiteOrderAndVerify(orderId);
   }
 
   async closePosition(sym, pos, refExitPrice, reason) {
@@ -1232,9 +1239,10 @@ class AutoPilotDaemon {
             differences: { [sym]: `Protective stop cancellation unverified (${cancel.status})` },
             checked_at: new Date().toISOString(),
           };
+          this.state.day_state.kill_switch_triggered = true;
           this.logEvent(
             'CRITICAL',
-            `${sym} stop cancellation could not be verified after two retries; exit halted to prevent double fill.`
+            `${sym} stop status is ${cancel.status}; cancellation was not confirmed, exit halted and kill switch triggered.`
           );
           return;
         }

@@ -27,10 +27,14 @@ A low-latency Indian stock market (NSE/BSE) intraday research, screening, fixed-
 ```powershell
 # Node.js 24+ is required because audit/ledger storage uses `node:sqlite` without experimental flags.
 npm install
+Copy-Item .env.example .env
+# Open .env in a text editor and replace the empty values for the services you use.
 npm run dev
 ```
 
-The application serves the API and built frontend from `http://127.0.0.1:3000`. For production, run `npm run build` followed by `npm start`.
+For Fyers market data, set `FYERS_APP_ID` and `FYERS_ACCESS_TOKEN`. For Zerodha Kite, set `KITE_API_KEY`, `KITE_API_SECRET`, and `KITE_ACCESS_TOKEN`. The template also lists optional Gemini (`GEMINI_API_KEY`), Zero IP (`ZERO_IP_*`), and broker algo onboarding (`SEBI_*`) settings. Leave unused values empty.
+
+The server loads `.env` automatically when started with `npm run dev` or `npm start`; variables already present in the process environment take precedence. `.env.example` is only a template and is not loaded directly. Keep real credentials in `.env` (which is git-ignored), never commit them. For the systemd deployment, configure `/etc/indian-trader/env` instead. The application serves the API and built frontend from `http://127.0.0.1:3000`. For production, run `npm run build` followed by `npm start`.
 
 ## Live-trading gate
 

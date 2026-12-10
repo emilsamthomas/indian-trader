@@ -1,8 +1,13 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertOctagon, CheckCircle2, FlaskConical, Play, XCircle } from 'lucide-react';
+import { AlertOctagon, CheckCircle2, FlaskConical, Play, TrendingUp, XCircle } from 'lucide-react';
 import { quantApi } from '../api/client';
-import type { BacktestRunResponse, BacktestTuneResponse, StrategyAcceptance } from '../api/types';
+import type {
+  BacktestRunResponse,
+  BacktestTuneResponse,
+  CncBacktestResponse,
+  StrategyAcceptance,
+} from '../api/types';
 import {
   evaluateStrategyPassed,
   formatExpectancyR,
@@ -44,6 +49,9 @@ export function StrategyAcceptancePanel({
   const [ruleLabOpen, setRuleLabOpen] = useState(false);
   const [rulePrompt, setRulePrompt] = useState('RS_LEADER_EOD, risk 1%, max charges 15%');
   const [tuneResult, setTuneResult] = useState<BacktestTuneResponse | null>(null);
+  const [cncLabOpen, setCncLabOpen] = useState(false);
+  const [cncMode, setCncMode] = useState<'monthly_momentum' | 'swing'>('monthly_momentum');
+  const [cncResult, setCncResult] = useState<CncBacktestResponse | null>(null);
 
   const historyQuery = useQuery({
     queryKey: ['history-status', demoMode],
@@ -52,6 +60,39 @@ export function StrategyAcceptancePanel({
     retry: false,
   });
   const hist = historyQuery.data;
+
+  const cncSignalsQuery = useQuery({
+    queryKey: ['cnc-signals', capitalInput],
+    queryFn: () => {
+      const cap = Number(capitalInput);
+      return quantApi.getCncSignals(Number.isFinite(cap) && cap >= 5000 ? cap : capitalInr, 3);
+    },
+    enabled: cncLabOpen && !demoMode,
+    staleTime: 120_000,
+    retry: false,
+  });
+
+  const cncMutation = useMutation({
+    mutationFn: () => {
+      const cap = Number(capitalInput);
+      return quantApi.runCncBacktest({
+        mode: cncMode,
+        capital_inr: Number.isFinite(cap) && cap >= 5000 ? cap : capitalInr,
+        top_k: 3,
+      });
+    },
+    onSuccess: (res) => {
+      setCncResult(res);
+      if (!res.ok) {
+        setActionError(res.error || 'CNC 5Y backtest failed.');
+      } else {
+        setActionError(null);
+      }
+    },
+    onError: (err: Error) => {
+      setActionError(err.message);
+    },
+  });
 
   const gate = isAggregateAcceptancePassing(acceptance, enabledStrategies);
   const agg = acceptance?.aggregate_acceptance;
@@ -208,6 +249,19 @@ export function StrategyAcceptancePanel({
               <FlaskConical className="w-3 h-3" />
               <span>Rule Lab</span>
             </button>
+            <button
+              type="button"
+              onClick={() => setCncLabOpen((prev) => !prev)}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold border rounded transition-colors cursor-pointer ${
+                cncLabOpen
+                  ? 'text-emerald-200 bg-emerald-500/20 border-emerald-400/50'
+                  : 'text-[#94a3b8] bg-[#070a10] hover:text-emerald-200 border-[#243044]'
+              }`}
+              title="5-Year Daily Equity Delivery (CNC) Momentum & Swing Lab with real Zerodha CNC charges"
+            >
+              <TrendingUp className="w-3 h-3" />
+              <span>CNC 5Y Lab</span>
+            </button>
           </div>
 
           <span className="text-[#8b9bb4]">
@@ -323,6 +377,162 @@ export function StrategyAcceptancePanel({
               >
                 {tuneResult.dsr?.pass ? 'ROBUST EDGE' : 'NEEDS MORE OOS / LOWER COST'}
               </span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* CNC 5Y Delivery Lab Drawer (Real Zerodha CNC Charges: ₹0 brok + 0.1% buy/sell STT + ₹15.34 DP) */}
+      {cncLabOpen && (
+        <div className="px-3 py-2.5 bg-[#081014] border-b border-emerald-500/30 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label="CNC strategy mode"
+                value={cncMode}
+                onChange={(e) => setCncMode(e.target.value as 'monthly_momentum' | 'swing')}
+                className="px-2 py-1 text-xs bg-[#070a10] border border-[#243044] rounded text-[#e8eef7] focus:outline-none focus:border-emerald-400"
+              >
+                <option value="monthly_momentum">Monthly Momentum (Top-3 · 12M &gt; 200-DMA)</option>
+                <option value="swing">Daily Swing (RSI2 / RS Breakout / 50-DMA)</option>
+              </select>
+              <button
+                type="button"
+                disabled={cncMutation.isPending}
+                onClick={() => cncMutation.mutate()}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-emerald-100 bg-emerald-600/25 hover:bg-emerald-600/35 border border-emerald-500/50 rounded transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <TrendingUp className="w-3.5 h-3.5" />
+                <span>{cncMutation.isPending ? 'Running 5Y CNC…' : 'Run 5Y CNC Backtest'}</span>
+              </button>
+            </div>
+            <span className="text-[11px] tabular-mono text-[#7c93a8]">
+              Real Zerodha CNC: ₹0 brok · 0.1% buy/sell STT · ₹15.34 DP sell fee
+            </span>
+          </div>
+
+          {cncResult?.ok && cncResult.overall && (
+            <div className="space-y-1.5 text-[11px] tabular-mono text-[#cbd5e1] bg-[#0b131b] border border-[#1c2b3a] rounded px-2.5 py-2">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                <span className="text-emerald-300 font-semibold">
+                  Overall ({cncResult.symbols_count} syms · {cncResult.date_range}):
+                </span>
+                <span>
+                  Net:{' '}
+                  <strong
+                    className={
+                      cncResult.overall.net_pnl_inr >= 0 ? 'text-emerald-400' : 'text-red-400'
+                    }
+                  >
+                    {formatSignedINR(cncResult.overall.net_pnl_inr)} ({cncResult.overall.cagr_pct}%
+                    CAGR)
+                  </strong>
+                </span>
+                <span>
+                  PF: <strong>{cncResult.overall.profit_factor}</strong>
+                </span>
+                <span>
+                  Charges: <strong className="text-amber-300">{formatINR(cncResult.overall.total_charges_inr)}</strong>
+                </span>
+                <span>
+                  Max DD: <strong>{cncResult.overall.max_drawdown_pct}%</strong>
+                </span>
+                <span>
+                  Trades: <strong>{cncResult.overall.trades}</strong> (WR {cncResult.overall.win_rate_pct}%)
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[#94a3b8]">
+                {cncResult.in_sample && (
+                  <span>
+                    IS (70%):{' '}
+                    <strong
+                      className={
+                        cncResult.in_sample.net_pnl_inr >= 0 ? 'text-emerald-400' : 'text-red-400'
+                      }
+                    >
+                      {formatSignedINR(cncResult.in_sample.net_pnl_inr)}
+                    </strong>{' '}
+                    (PF {cncResult.in_sample.profit_factor})
+                  </span>
+                )}
+                {cncResult.out_of_sample && (
+                  <span>
+                    OOS (30%):{' '}
+                    <strong
+                      className={
+                        cncResult.out_of_sample.net_pnl_inr >= 0 ? 'text-emerald-400' : 'text-red-400'
+                      }
+                    >
+                      {formatSignedINR(cncResult.out_of_sample.net_pnl_inr)}
+                    </strong>{' '}
+                    (PF {cncResult.out_of_sample.profit_factor})
+                  </span>
+                )}
+                {cncResult.stress_2x?.overall && (
+                  <span>
+                    2x Cost Overall:{' '}
+                    <strong
+                      className={
+                        cncResult.stress_2x.overall.net_pnl_inr >= 0
+                          ? 'text-emerald-400'
+                          : 'text-red-400'
+                      }
+                    >
+                      {formatSignedINR(cncResult.stress_2x.overall.net_pnl_inr)} (
+                      {cncResult.stress_2x.overall.cagr_pct}% CAGR)
+                    </strong>
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+
+          {cncSignalsQuery.data?.ok && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-[11px] tabular-mono">
+              <div className="bg-[#0b131b] border border-[#1c2b3a] rounded px-2.5 py-1.5">
+                <div className="text-[10px] uppercase tracking-wider text-emerald-400 font-semibold mb-1">
+                  Monthly Momentum Top-3 ({cncSignalsQuery.data.date || 'latest'})
+                </div>
+                {cncSignalsQuery.data.monthly_top_picks.length ? (
+                  <div className="space-y-1">
+                    {cncSignalsQuery.data.monthly_top_picks.map((p) => (
+                      <div key={p.symbol} className="flex items-center justify-between text-[#e2e8f0]">
+                        <span>
+                          <strong>{p.symbol}</strong> · {formatINR(p.ltp)}
+                        </span>
+                        <span className="text-emerald-400">
+                          +{p.ret_6m_pct}% (6M) · {p.suggested_qty} qty
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="text-[#64748b]">No stocks currently above 200-DMA.</div>
+                )}
+              </div>
+
+              <div className="bg-[#0b131b] border border-[#1c2b3a] rounded px-2.5 py-1.5">
+                <div className="text-[10px] uppercase tracking-wider text-sky-400 font-semibold mb-1">
+                  Daily Swing Setups ({cncSignalsQuery.data.swing_signals.length} matched)
+                </div>
+                {cncSignalsQuery.data.swing_signals.length ? (
+                  <div className="space-y-1">
+                    {cncSignalsQuery.data.swing_signals.slice(0, 3).map((s) => (
+                      <div key={`${s.symbol}-${s.strategy}`} className="flex items-center justify-between text-[#e2e8f0]">
+                        <span>
+                          <strong>{s.symbol}</strong>{' '}
+                          <span className="text-[#7c93a8]">{s.strategy.replace('CNC_', '')}</span>
+                        </span>
+                        <span className="text-sky-300">
+                          {formatINR(s.entry_ref)} · {s.suggested_qty}q · fee ~{formatINR(s.est_cnc_charges_inr)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="text-[#64748b]">No daily swing setups on latest close.</div>
+                )}
+              </div>
             </div>
           )}
         </div>

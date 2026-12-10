@@ -52,6 +52,12 @@ import { deflatedSharpeRatio } from './server/validationStats.mjs';
 import { testZeroIpTunnel } from './server/zeroIpProxy.mjs';
 import { getClosedTrades } from './server/stateStore.mjs';
 import { nowIstParts } from './server/configStore.mjs';
+import {
+  CNC_STRATEGIES,
+  runCncMonthlyMomentumBacktest,
+  runCncSwingBacktest,
+  scanCncSwingSignals,
+} from './server/cncSwingEngine.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
@@ -860,6 +866,94 @@ app.post('/api/backtest/tune', async (req, res) => {
         pass: dsr.dsr >= 0.95 && Number(stressAgg.expectancy_net_r ?? -1) > 0,
       },
       acceptance: baseline.aggregate_acceptance,
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post('/api/cnc/backtest', (req, res) => {
+  try {
+    const b = req.body || {};
+    const mode = b.mode === 'swing' ? 'swing' : 'monthly_momentum';
+    const capitalInr = Math.max(5000, Number(b.capital_inr ?? 30000));
+    const topK = Math.max(1, Math.min(10, Number(b.top_k ?? 3)));
+    const lookbackDays = Math.max(60, Math.min(365, Number(b.lookback_days ?? 252)));
+    const rebalanceDays = Math.max(5, Math.min(63, Number(b.rebalance_days ?? 21)));
+    const enabledStrategies =
+      Array.isArray(b.enabled_strategies) && b.enabled_strategies.length
+        ? b.enabled_strategies
+        : CNC_STRATEGIES;
+
+    if (mode === 'swing') {
+      const base = runCncSwingBacktest({
+        capitalInr,
+        maxPositions: topK,
+        enabledStrategies,
+        costMultiplier: 1.0,
+      });
+      if (!base.ok) return res.status(404).json(base);
+      const stress2x = runCncSwingBacktest({
+        capitalInr,
+        maxPositions: topK,
+        enabledStrategies,
+        costMultiplier: 2.0,
+      });
+      return res.json({
+        ...base,
+        mode: 'swing',
+        stress_2x: {
+          overall: stress2x.overall,
+          out_of_sample: stress2x.out_of_sample,
+        },
+        current_top_picks: [],
+      });
+    }
+
+    const base = runCncMonthlyMomentumBacktest({
+      capitalInr,
+      topK,
+      rebalanceDays,
+      lookbackDays,
+      costMultiplier: 1.0,
+    });
+    if (!base.ok) return res.status(404).json(base);
+    const stress2x = runCncMonthlyMomentumBacktest({
+      capitalInr,
+      topK,
+      rebalanceDays,
+      lookbackDays,
+      costMultiplier: 2.0,
+    });
+    return res.json({
+      ...base,
+      mode: 'monthly_momentum',
+      stress_2x: {
+        overall: stress2x.overall,
+        out_of_sample: stress2x.out_of_sample,
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.get('/api/cnc/signals', (req, res) => {
+  try {
+    const capitalInr = Math.max(5000, Number(req.query.capital_inr ?? 30000));
+    const maxPositions = Math.max(1, Math.min(10, Number(req.query.top_k ?? 3)));
+    const swing = scanCncSwingSignals({ capitalInr, maxPositions });
+    const mom = runCncMonthlyMomentumBacktest({
+      capitalInr,
+      topK: maxPositions,
+      costMultiplier: 1.0,
+    });
+    return res.json({
+      ok: Boolean(swing.ok || mom.ok),
+      date: swing.date || mom.date_range?.end || null,
+      scanned: swing.scanned || mom.symbols_count || 0,
+      monthly_top_picks: mom.ok ? mom.current_top_picks || [] : [],
+      swing_signals: swing.ok ? swing.signals || [] : [],
     });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });

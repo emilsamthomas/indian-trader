@@ -609,3 +609,88 @@ export interface BacktestTuneResponse {
   };
   error?: string;
 }
+
+export interface CncMetricsBlock {
+  trades: number;
+  win_rate_pct: number;
+  profit_factor: number;
+  gross_pnl_inr: number;
+  total_charges_inr: number;
+  net_pnl_inr: number;
+  net_return_pct: number;
+  cagr_pct: number;
+  max_drawdown_pct: number;
+  expectancy_r: number;
+  trade_sharpe: number;
+  dsr: number;
+  avg_hold_days: number;
+}
+
+export interface CncMonthlyPick {
+  symbol: string;
+  ltp: number;
+  sma200: number;
+  ret_6m_pct: number;
+  score: number;
+  suggested_qty: number;
+}
+
+export interface CncSwingSignal {
+  symbol: string;
+  strategy: string;
+  entry_ref: number;
+  stop: number;
+  target: number;
+  atr: number;
+  score: number;
+  rsi2: number;
+  rsi14: number;
+  ret60: number;
+  rationale: string;
+  industry: string;
+  suggested_qty: number;
+  position_value_inr: number;
+  est_cnc_charges_inr: number;
+  date: string;
+}
+
+export interface CncBacktestPayload {
+  mode?: 'monthly_momentum' | 'swing';
+  capital_inr?: number;
+  top_k?: number;
+  lookback_days?: number;
+  rebalance_days?: number;
+  enabled_strategies?: string[];
+}
+
+export interface CncBacktestResponse {
+  ok: boolean;
+  mode?: 'monthly_momentum' | 'swing';
+  strategy?: string;
+  symbols_count?: number;
+  sessions_tested?: number;
+  date_range?: string;
+  split_date?: string;
+  capital_inr?: number;
+  ending_equity_inr?: number;
+  total_charges_inr?: number;
+  max_drawdown_pct?: number;
+  overall?: CncMetricsBlock;
+  in_sample?: CncMetricsBlock;
+  out_of_sample?: CncMetricsBlock;
+  stress_2x?: {
+    overall?: CncMetricsBlock;
+    out_of_sample?: CncMetricsBlock;
+  };
+  current_top_picks?: CncMonthlyPick[];
+  error?: string;
+}
+
+export interface CncSignalsResponse {
+  ok: boolean;
+  date: string | null;
+  scanned: number;
+  monthly_top_picks: CncMonthlyPick[];
+  swing_signals: CncSwingSignal[];
+  error?: string;
+}

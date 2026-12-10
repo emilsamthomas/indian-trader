@@ -6,6 +6,9 @@ import type {
   BacktestTunePayload,
   BacktestTuneResponse,
   CandleInterval,
+  CncBacktestPayload,
+  CncBacktestResponse,
+  CncSignalsResponse,
   DaemonState,
   ExecutionMode,
   HealthResponse,
@@ -382,5 +385,22 @@ export const quantApi = {
     return requestJson<AutopilotActionResponse>('/api/autopilot/panic', {
       method: 'POST',
     });
+  },
+
+  /** POST /api/cnc/backtest — 5-year Daily Equity Delivery (CNC) backtest with real Zerodha CNC charges */
+  async runCncBacktest(payload: CncBacktestPayload): Promise<CncBacktestResponse> {
+    return requestJson<CncBacktestResponse>('/api/cnc/backtest', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  /** GET /api/cnc/signals — Daily CNC monthly momentum top picks + daily swing signals */
+  async getCncSignals(capitalInr = 30000, topK = 3): Promise<CncSignalsResponse> {
+    const qs = new URLSearchParams({
+      capital_inr: String(capitalInr),
+      top_k: String(topK),
+    });
+    return requestJson<CncSignalsResponse>(`/api/cnc/signals?${qs.toString()}`);
   },
 };

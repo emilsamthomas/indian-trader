@@ -18,8 +18,8 @@ function parseArgs(argv) {
   const args = { years: 3, interval: '5m', symbols: '50', delayMs: 220 };
   for (const raw of argv.slice(2)) {
     const [k, v] = raw.replace(/^--/, '').split('=');
-    if (k === 'years' && Number.isFinite(Number(v))) args.years = Math.max(0.25, Math.min(9, Number(v)));
-    else if (k === 'interval' && ['1m', '5m', '15m'].includes(v)) args.interval = v;
+    if (k === 'years' && Number.isFinite(Number(v))) args.years = Math.max(0.25, Math.min(10, Number(v)));
+    else if (k === 'interval' && ['1m', '5m', '15m', '1d'].includes(v)) args.interval = v;
     else if (k === 'symbols' && v) args.symbols = v;
     else if (k === 'delay' && Number.isFinite(Number(v))) args.delayMs = Math.max(100, Number(v));
   }
@@ -79,9 +79,9 @@ async function main() {
       .filter(Boolean);
   }
 
-  const resMap = { '1m': '1', '5m': '5', '15m': '15' };
+  const resMap = { '1m': '1', '5m': '5', '15m': '15', '1d': 'D' };
   const resolution = resMap[args.interval] || '5';
-  const chunkDays = args.interval === '1m' ? 85 : 95;
+  const chunkDays = args.interval === '1d' ? 360 : args.interval === '1m' ? 85 : 95;
   const totalDays = Math.round(args.years * 365);
   const endDate = new Date(`${nowIstParts().date}T00:00:00Z`);
   const startDate = new Date(endDate.getTime() - totalDays * 86400 * 1000);

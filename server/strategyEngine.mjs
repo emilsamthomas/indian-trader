@@ -2,6 +2,9 @@
  * Adaptive Multi-Strategy Intraday Engine & Walk-Forward Backtester (Long & Short).
  */
 
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { loadNiftyMetadata } from './configStore.mjs';
 import { computeAtrAndChoppiness, computeRsi, detectSmcStructures } from './quantValidator.mjs';
 import {
@@ -13,12 +16,60 @@ import {
   sizeAndValidateSignal,
 } from './riskController.mjs';
 
+const ROOT_DIR = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+
 export const ALL_STRATEGIES = [
   'ORB_REGIME',
   'VWAP_SMC_PULLBACK',
   'VWAP_BAND_REVERSION',
   'SQUEEZE_CLIMAX',
 ];
+
+function parseCsvRow(line) {
+  const cells = [];
+  let cell = '';
+  let quoted = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const char = line[i];
+    if (char === '"' && quoted && line[i + 1] === '"') {
+      cell += '"';
+      i += 1;
+    } else if (char === '"') {
+      quoted = !quoted;
+    } else if (char === ',' && !quoted) {
+      cells.push(cell.trim());
+      cell = '';
+    } else {
+      cell += char;
+    }
+  }
+  cells.push(cell.trim());
+  return cells;
+}
+
+function loadTradeToTradeSymbols() {
+  const traderDir = path.resolve(process.env.TRADER_DATA_DIR || path.join(ROOT_DIR, 'trader-in'));
+  const contents = fs.readFileSync(path.join(traderDir, 'sec_list.csv'), 'utf8');
+  const rows = contents.split(/\r?\n/).filter((line) => line.trim());
+  if (!rows.length) return new Set();
+  const headers = parseCsvRow(rows[0].replace(/^\uFEFF/, '')).map((header) =>
+    header.replace(/^"|"$/g, '').trim().toUpperCase()
+  );
+  const symbolIndex = headers.indexOf('SYMBOL');
+  const seriesIndex = headers.indexOf('SERIES');
+  if (symbolIndex < 0 || seriesIndex < 0) {
+    throw new Error('trader-in/sec_list.csv must contain SYMBOL and SERIES columns.');
+  }
+
+  const excluded = new Set();
+  for (const line of rows.slice(1)) {
+    const cells = parseCsvRow(line);
+    const symbol = cells[symbolIndex]?.toUpperCase();
+    const series = cells[seriesIndex]?.toUpperCase();
+    if (symbol && (series === 'BE' || series === 'BZ')) excluded.add(symbol);
+  }
+  return excluded;
+}
 
 function calculateAcceptance(netRValues, minimumTrades) {
   const values = netRValues.filter(Number.isFinite);
@@ -468,6 +519,7 @@ export function runWalkforwardBacktest({
 }) {
   const prof = mergeRiskProfile(riskProfile);
   const metaMap = loadNiftyMetadata();
+  const tradeToTradeExcluded = loadTradeToTradeSymbols();
   let equity = Number(prof.capital_inr);
   const startEquity = equity;
   let peakEquity = equity;
@@ -524,6 +576,7 @@ export function runWalkforwardBacktest({
       consecutive_losses: 0,
       kill_switch_triggered: false,
       open_positions: {},
+      trade_to_trade_excluded: [...tradeToTradeExcluded],
     };
 
     for (const hhmm of Array.from(allHhmms).sort()) {
@@ -650,6 +703,16 @@ export function runWalkforwardBacktest({
         if (sig.score < 70) continue;
 
         const sMeta = metaMap[sig.symbol] || {};
+        let circuitBand = null;
+        if (sMeta.band != null) {
+          const previousClose = historyPrefixBySym[sig.symbol]?.at(-1)?.close;
+          const band = Number(sMeta.band);
+          if (!Number.isFinite(band) || !Number.isFinite(Number(previousClose)) || Number(previousClose) <= 0) continue;
+          circuitBand = {
+            lower: Number(previousClose) * (1 - band / 100),
+            upper: Number(previousClose) * (1 + band / 100),
+          };
+        }
         const tSz = nseTickSize(sig.entry);
         const slippedEntry = sig.entry + (sig.side === 'LONG' ? tSz : -tSz);
         const curProf = { ...prof, capital_inr: equity };
@@ -663,6 +726,7 @@ export function runWalkforwardBacktest({
           riskProfile: curProf,
           dayState,
           nowHhmm: hhmm,
+          circuitBand,
         });
         if (sized.approved) {
           dayState.open_positions[sig.symbol] = {

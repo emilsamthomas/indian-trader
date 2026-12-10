@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { checkMarketSession, reconcilePositions } from '../server/autopilot.mjs';
+import { loadNiftyMetadata } from '../server/configStore.mjs';
 import {
   calculateAggregateAcceptance,
   calculateStrategyAcceptance,
@@ -12,6 +16,21 @@ import {
   roundToNseTick,
   sizeAndValidateSignal,
 } from '../server/riskController.mjs';
+
+function withSecListCsv(contents, callback) {
+  const originalTraderDataDir = process.env.TRADER_DATA_DIR;
+  const traderDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'walkforward-'));
+  process.env.TRADER_DATA_DIR = traderDataDir;
+  const securityListPath = path.join(traderDataDir, 'sec_list.csv');
+  try {
+    fs.writeFileSync(securityListPath, contents);
+    return callback(securityListPath);
+  } finally {
+    if (originalTraderDataDir === undefined) delete process.env.TRADER_DATA_DIR;
+    else process.env.TRADER_DATA_DIR = originalTraderDataDir;
+    fs.rmSync(traderDataDir, { recursive: true, force: true });
+  }
+}
 
 test('NSE tick ladder and conservative rounding', () => {
   assert.equal(nseTickSize(249.99), 0.01);
@@ -145,15 +164,66 @@ test('walk-forward backtest reports the held-out split only when both partitions
     ),
   });
 
-  const splitReport = runWalkforwardBacktest({ symbolCandles: makeCandles(dates) });
-  assert.equal(splitReport.sessions_tested, dates.length);
-  assert.equal(splitReport.out_of_sample, true);
-  assert.equal(splitReport.split_date, dates[2]);
-  assert.equal(splitReport.by_strategy.ORB_REGIME.trades, 0);
-  assert.equal(splitReport.aggregate_acceptance.trades, 0);
+  withSecListCsv('SYMBOL,SERIES\n', () => {
+    const splitReport = runWalkforwardBacktest({ symbolCandles: makeCandles(dates) });
+    assert.equal(splitReport.sessions_tested, dates.length);
+    assert.equal(splitReport.out_of_sample, true);
+    assert.equal(splitReport.split_date, dates[2]);
+    assert.equal(splitReport.by_strategy.ORB_REGIME.trades, 0);
+    assert.equal(splitReport.aggregate_acceptance.trades, 0);
 
-  const unsplitReport = runWalkforwardBacktest({ symbolCandles: makeCandles(dates.slice(0, 1)) });
-  assert.equal(unsplitReport.out_of_sample, false);
-  assert.equal(unsplitReport.split_date, null);
-  assert.equal(unsplitReport.aggregate_acceptance.trades, 0);
+    const unsplitReport = runWalkforwardBacktest({ symbolCandles: makeCandles(dates.slice(0, 1)) });
+    assert.equal(unsplitReport.out_of_sample, false);
+    assert.equal(unsplitReport.split_date, null);
+    assert.equal(unsplitReport.aggregate_acceptance.trades, 0);
+  });
+});
+
+test('walk-forward backtest rejects an ORB candidate at the upper circuit band and BE/BZ symbols', () => {
+  const metadata = loadNiftyMetadata().RELIANCE;
+  const originalBand = metadata.band;
+  const bar = (date, minute, open, high, low, close, volume = 100) => ({
+    ist: `${date}T${String(9 + Math.floor(minute / 60)).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')}:00+05:30`,
+    open,
+    high,
+    low,
+    close,
+    volume,
+  });
+  const previousSession = Array.from({ length: 6 }, (_, index) =>
+    bar('2026-01-05', 15 + index * 5, 100, 100.1, 99.8, 100 + 0.02 * Math.sin((index / 2) * Math.PI * 2))
+  );
+  const today = [];
+  for (let index = 0; index < 15; index += 1) {
+    let close = index === 14 ? 100.19 : 99.7 + 0.02 * Math.sin((index / 2) * Math.PI * 2);
+    if (index === 13) close = 100;
+    const open = index === 14 ? 100.1 : index ? today[index - 1].close : close;
+    const high = index < 3 ? 100.1 : Math.max(open, close) + 0.015;
+    const low = index < 3 ? 99.9 : Math.min(open, close) - 0.015;
+    today.push(bar('2026-01-06', 15 + index * 5, open, high, low, close, index === 14 ? 200 : 100));
+  }
+  const symbolCandles = { RELIANCE: [...previousSession, ...today] };
+  const tradesOnCandidateDay = (report) =>
+    report.equity_curve.find((session) => session.date === '2026-01-06').trades;
+
+  withSecListCsv('SYMBOL,NAME OF COMPANY,SERIES\nRELIANCE,Reliance Industries Ltd.,EQ\n', (securityListPath) => {
+    try {
+      metadata.band = null;
+      const baseline = runWalkforwardBacktest({ symbolCandles, enabledStrategies: ['ORB_REGIME'] });
+      assert.equal(tradesOnCandidateDay(baseline), 1, 'fixture should produce an ORB candidate');
+
+      metadata.band = 0.2;
+      const atUpperBand = runWalkforwardBacktest({ symbolCandles, enabledStrategies: ['ORB_REGIME'] });
+      assert.equal(tradesOnCandidateDay(atUpperBand), 0);
+
+      metadata.band = null;
+      for (const series of ['BE', 'BZ']) {
+        fs.writeFileSync(securityListPath, `SYMBOL,NAME OF COMPANY,SERIES\nRELIANCE,Reliance Industries Ltd.,${series}\n`);
+        const tradeToTrade = runWalkforwardBacktest({ symbolCandles, enabledStrategies: ['ORB_REGIME'] });
+        assert.equal(tradesOnCandidateDay(tradeToTrade), 0);
+      }
+    } finally {
+      metadata.band = originalBand;
+    }
+  });
 });

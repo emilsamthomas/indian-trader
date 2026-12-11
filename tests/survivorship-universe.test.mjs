@@ -1,0 +1,108 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildPointInTimeMembership,
+  runUniverseModeBacktest,
+} from '../server/survivorshipUniverse.mjs';
+
+function makeTradingDates(count, startIso = '2023-01-02') {
+  const dates = [];
+  const d = new Date(`${startIso}T00:00:00Z`);
+  while (dates.length < count) {
+    const dow = d.getUTCDay();
+    if (dow !== 0 && dow !== 6) {
+      dates.push(d.toISOString().slice(0, 10));
+    }
+    d.setUTCDate(d.getUTCDate() + 1);
+  }
+  return dates;
+}
+
+function makeBars(dates, dailyRate, startPrice = 100) {
+  let px = startPrice;
+  return dates.map((date, idx) => {
+    const open = px;
+    const close = idx === 0 ? startPrice : px * (1 + dailyRate);
+    px = close;
+    return {
+      ts: Date.parse(`${date}T09:15:00Z`),
+      date,
+      open: +open.toFixed(4),
+      high: +(Math.max(open, close) * 1.005).toFixed(4),
+      low: +(Math.min(open, close) * 0.995).toFixed(4),
+      close: +close.toFixed(4),
+      volume: 500000,
+    };
+  });
+}
+
+test('buildPointInTimeMembership walks reconstitutions backward accurately', () => {
+  const currentSymbols = ['STAY', 'ADDED_2025', 'ADDED_2024'];
+  const reconstitutions = [
+    { effective_date: '2024-03-28', included: ['ADDED_2024'], excluded: ['REMOVED_2024'] },
+    { effective_date: '2025-03-28', included: ['ADDED_2025'], excluded: ['REMOVED_2025'] },
+  ];
+
+  const asOf = buildPointInTimeMembership(currentSymbols, reconstitutions);
+
+  const after2025 = asOf('2025-03-28');
+  assert.deepEqual([...after2025].sort(), ['ADDED_2024', 'ADDED_2025', 'STAY']);
+
+  const between = asOf('2025-03-27');
+  assert.deepEqual([...between].sort(), ['ADDED_2024', 'REMOVED_2025', 'STAY']);
+
+  const exact2024 = asOf('2024-03-28');
+  assert.deepEqual([...exact2024].sort(), ['ADDED_2024', 'REMOVED_2025', 'STAY']);
+
+  const before2024 = asOf('2024-03-27');
+  assert.deepEqual([...before2024].sort(), ['REMOVED_2024', 'REMOVED_2025', 'STAY']);
+});
+
+test('runUniverseModeBacktest removes future-added survivors in point_in_time mode', () => {
+  const dates = makeTradingDates(340, '2023-01-02');
+  const reconstitutionDate = dates[330];
+
+  const candlesMap = {
+    STEADY: makeBars(dates, 0.0008, 100),
+    DEMOTED_OK: makeBars(dates, 0.0018, 100),
+    FUTURE_WINNER: makeBars(dates, 0.0045, 100),
+  };
+
+  const currentSymbols = ['STEADY', 'FUTURE_WINNER'];
+  const reconstitutions = [
+    {
+      effective_date: reconstitutionDate,
+      included: ['FUTURE_WINNER'],
+      excluded: ['DEMOTED_OK'],
+    },
+  ];
+
+  const common = {
+    candlesMap,
+    currentSymbols,
+    reconstitutions,
+    capitalInr: 300000,
+    topK: 1,
+    rebalanceDays: 21,
+    lookbackDays: 200,
+    minAdv20Inr: 1e6,
+    useMarket200DmaCashGate: false,
+    costMultiplier: 2.0,
+  };
+
+  const curr = runUniverseModeBacktest({ ...common, universeMode: 'current_survivors' });
+  const pit = runUniverseModeBacktest({ ...common, universeMode: 'point_in_time' });
+
+  assert.equal(curr.universe_mode, 'current_survivors');
+  assert.equal(pit.universe_mode, 'point_in_time');
+  assert.equal(curr.non_current_picks, 0);
+  assert.ok(pit.non_current_picks > 0, 'point_in_time mode must pick historically eligible demoted stocks');
+  assert.ok(
+    curr.post_tax_cagr_pct > pit.post_tax_cagr_pct,
+    `expected survivor-biased CAGR (${curr.post_tax_cagr_pct}) > PIT CAGR (${pit.post_tax_cagr_pct})`
+  );
+  assert.ok(
+    curr.ew_cagr_pct > pit.ew_cagr_pct,
+    `expected survivor-biased EW benchmark (${curr.ew_cagr_pct}) > PIT EW benchmark (${pit.ew_cagr_pct})`
+  );
+});

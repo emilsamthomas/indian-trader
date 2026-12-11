@@ -1,10 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const traderDir = fs.mkdtempSync(path.join(os.tmpdir(), 'indian-trader-mp-'));
+process.env.TRADER_DATA_DIR = traderDir;
+
+const {
   buildKiteOrderForm,
   cancelKiteOrderAndVerify,
   MARKET_PROTECTION_PCT,
-} from '../server/autopilot.mjs';
+} = await import('../server/autopilot.mjs');
 
 const orderDetails = {
   symbol: 'RELIANCE',

@@ -3,8 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { checkMarketSession, reconcilePositions } from '../server/autopilot.mjs';
-import { loadNiftyMetadata } from '../server/configStore.mjs';
+const stageGTraderDir = fs.mkdtempSync(path.join(os.tmpdir(), 'indian-trader-stageg-'));
+process.env.TRADER_DATA_DIR = stageGTraderDir;
+
+const [{ checkMarketSession, reconcilePositions }, { loadNiftyMetadata }] = await Promise.all([
+  import('../server/autopilot.mjs'),
+  import('../server/configStore.mjs'),
+]);
 import {
   calculateAggregateAcceptance,
   calculateStrategyAcceptance,

@@ -142,3 +142,66 @@ test('point_in_time gate-OFF arm produces a non-empty trade list', () => {
   assert.equal(res.trades, res.closed_trades.length);
   assert.ok(Number.isFinite(res.calmar), 'calmar must be finite');
 });
+
+test('equal_weight_proxy fallback prices unrecoverable PIT members and applies distress drag', () => {
+  const dates = makeTradingDates(340, '2023-01-02');
+  const reconstitutionDate = dates[330];
+
+  // DELISTED_NO_DATA was a historical PIT member before reconstitutionDate, but has no OHLCV bars.
+  const candlesMap = {
+    STEADY: makeBars(dates, 0.0008, 100),
+    ACTIVE_B: makeBars(dates, 0.0014, 100),
+    FUTURE_ADD: makeBars(dates, 0.0035, 100),
+  };
+
+  const common = {
+    candlesMap,
+    currentSymbols: ['STEADY', 'ACTIVE_B', 'FUTURE_ADD'],
+    reconstitutions: [
+      {
+        effective_date: reconstitutionDate,
+        included: ['FUTURE_ADD'],
+        excluded: ['DELISTED_NO_DATA'],
+      },
+    ],
+    universeMode: 'point_in_time',
+    capitalInr: 300000,
+    topK: 1,
+    rebalanceDays: 21,
+    lookbackDays: 200,
+    minAdv20Inr: 1e6,
+    useMarket200DmaCashGate: false,
+    costMultiplier: 2.0,
+  };
+
+  const neutral = runUniverseModeBacktest({
+    ...common,
+    missingMemberPolicy: 'equal_weight_proxy',
+    unrecoverableAnnualDragPct: 0,
+  });
+  const distressed = runUniverseModeBacktest({
+    ...common,
+    missingMemberPolicy: 'equal_weight_proxy',
+    unrecoverableAnnualDragPct: -30,
+  });
+  const dropped = runUniverseModeBacktest({
+    ...common,
+    missingMemberPolicy: 'drop',
+    unrecoverableAnnualDragPct: -30,
+  });
+
+  assert.equal(neutral.unrecoverable_fallback.policy, 'equal_weight_proxy');
+  assert.equal(neutral.unrecoverable_fallback.missing_symbols_count, 1);
+  assert.ok(neutral.unrecoverable_fallback.avg_missing_members_per_day > 0);
+  assert.ok(neutral.unrecoverable_fallback.avg_missing_weight_pct > 0);
+  assert.equal(distressed.unrecoverable_fallback.annual_drag_pct, -30);
+  assert.ok(
+    distressed.ew_cagr_pct < neutral.ew_cagr_pct,
+    `expected distress-drag EW (${distressed.ew_cagr_pct}) < neutral proxy EW (${neutral.ew_cagr_pct})`
+  );
+  assert.equal(
+    dropped.ew_cagr_pct,
+    neutral.ew_cagr_pct,
+    'drop policy ignores unrecoverable drag and matches 0%-drag equal-weight proxy'
+  );
+});

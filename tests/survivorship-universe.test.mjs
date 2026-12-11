@@ -106,3 +106,39 @@ test('runUniverseModeBacktest removes future-added survivors in point_in_time mo
     `expected survivor-biased EW benchmark (${curr.ew_cagr_pct}) > PIT EW benchmark (${pit.ew_cagr_pct})`
   );
 });
+
+test('point_in_time gate-OFF arm produces a non-empty trade list', () => {
+  const dates = makeTradingDates(340, '2023-01-02');
+  const reconstitutionDate = dates[330];
+
+  const candlesMap = {
+    STEADY: makeBars(dates, 0.0008, 100),
+    DEMOTED_OK: makeBars(dates, 0.0018, 100),
+    FUTURE_WINNER: makeBars(dates, 0.0045, 100),
+  };
+
+  const res = runUniverseModeBacktest({
+    candlesMap,
+    currentSymbols: ['STEADY', 'FUTURE_WINNER'],
+    reconstitutions: [
+      {
+        effective_date: reconstitutionDate,
+        included: ['FUTURE_WINNER'],
+        excluded: ['DEMOTED_OK'],
+      },
+    ],
+    universeMode: 'point_in_time',
+    capitalInr: 300000,
+    topK: 1,
+    rebalanceDays: 21,
+    lookbackDays: 200,
+    minAdv20Inr: 1e6,
+    useMarket200DmaCashGate: false,
+    costMultiplier: 2.0,
+  });
+
+  assert.ok(Array.isArray(res.closed_trades), 'closed_trades must be an array');
+  assert.ok(res.closed_trades.length > 0, 'gate-OFF arm must produce a non-empty trade list');
+  assert.equal(res.trades, res.closed_trades.length);
+  assert.ok(Number.isFinite(res.calmar), 'calmar must be finite');
+});

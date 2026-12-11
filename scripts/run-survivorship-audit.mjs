@@ -1,32 +1,26 @@
-﻿import fs from 'fs';
+import fs from 'fs';
 import path from 'path';
 import { loadPitCandles, runUniverseModeBacktest } from '../server/survivorshipUniverse.mjs';
 
 const rawList = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'trader-in', 'nifty500_symbols.json'), 'utf8'));
-const currentSymbols = (Array.isArray(rawList) ? rawList : rawList.symbols || []).map(s => typeof s === 'string' ? s : s.symbol).filter(Boolean);
+const currentSymbols = (Array.isArray(rawList) ? rawList : rawList.symbols || [])
+  .map((s) => (typeof s === 'string' ? s : s.symbol))
+  .filter(Boolean);
 const pitJson = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'trader-in', 'nifty500_pit_changes.json'), 'utf8'));
-const candlesMap = loadPitCandles();
-console.log('Loaded total candles (current + demoted PIT):', Object.keys(candlesMap).length, '| Reconstitutions:', pitJson.reconstitutions.length);
+const candles5y = loadPitCandles();
 
-const configs = [
-  { name: 'K=4  3L ADV>=25Cr Gate ON  (PIT window 2023-09-29..)', startDate: '2023-09-29', cap: 300000, k: 4, adv: 25e7, gate: true },
-  { name: 'K=4  3L ADV>=25Cr Gate OFF (PIT window 2023-09-29..)', startDate: '2023-09-29', cap: 300000, k: 4, adv: 25e7, gate: false },
-  { name: 'K=10 10L ADV>=25Cr Gate ON (PIT window 2023-09-29..)', startDate: '2023-09-29', cap: 1000000, k: 10, adv: 25e7, gate: true },
-  { name: 'K=10 10L ADV>=5Cr  Gate ON (PIT window 2023-09-29..)', startDate: '2023-09-29', cap: 1000000, k: 10, adv: 5e7, gate: true },
-  { name: 'K=4  3L ADV>=25Cr Gate ON  (Full 5Y 2022-09-30..)',    startDate: null,         cap: 300000, k: 4, adv: 25e7, gate: true },
-  { name: 'K=10 10L ADV>=25Cr Gate ON (Full 5Y 2022-09-30..)',   startDate: null,         cap: 1000000, k: 10, adv: 25e7, gate: true },
+console.log('Loaded 5Y candles (current + demoted PIT):', Object.keys(candles5y).length, '| Reconstitutions:', pitJson.reconstitutions.length);
+
+const grid = [
+  { label: 'K=4  INR 3L',  k: 4,  cap: 300000 },
+  { label: 'K=4  INR 10L', k: 4,  cap: 1000000 },
+  { label: 'K=10 INR 3L',  k: 10, cap: 300000 },
+  { label: 'K=10 INR 10L', k: 10, cap: 1000000 },
 ];
 
-for (const c of configs) {
-  const curr = runUniverseModeBacktest({ candlesMap, currentSymbols, reconstitutions: pitJson.reconstitutions, universeMode: 'current_survivors', startDate: c.startDate, capitalInr: c.cap, topK: c.k, minAdv20Inr: c.adv, useMarket200DmaCashGate: c.gate });
-  const pit  = runUniverseModeBacktest({ candlesMap, currentSymbols, reconstitutions: pitJson.reconstitutions, universeMode: 'point_in_time',     startDate: c.startDate, capitalInr: c.cap, topK: c.k, minAdv20Inr: c.adv, useMarket200DmaCashGate: c.gate });
-  console.log('\n--- ' + c.name + ' ---');
-  console.log('  CURRENT:', { range: curr.date_range, trades: curr.trades, postTaxCagr: curr.post_tax_cagr_pct, ewCagr: curr.ew_cagr_pct, alpha: curr.alpha_post_tax_pct, dd: curr.max_dd_pct, pf: curr.pf });
-  console.log('  PIT    :', { range: pit.date_range,  trades: pit.trades,  postTaxCagr: pit.post_tax_cagr_pct,  ewCagr: pit.ew_cagr_pct,  alpha: pit.alpha_post_tax_pct,  dd: pit.max_dd_pct,  pf: pit.pf, nonCurrentPicks: pit.non_current_picks });
-  console.log('  DELTA (PIT - CURR):', {
-    cagrDelta: +(pit.post_tax_cagr_pct - curr.post_tax_cagr_pct).toFixed(2),
-    ewDelta: +(pit.ew_cagr_pct - curr.ew_cagr_pct).toFixed(2),
-    alphaDelta: +(pit.alpha_post_tax_pct - curr.alpha_post_tax_pct).toFixed(2),
-    ddDelta: +(pit.max_dd_pct - curr.max_dd_pct).toFixed(2),
-  });
+console.log('\n=== FULL-WINDOW PIT (2022-09-29 -> 2026-12-11, ADV20 >= 25 Cr): GATE ON vs GATE OFF ===');
+for (const g of grid) {
+  const on = runUniverseModeBacktest({ candlesMap: candles5y, currentSymbols, reconstitutions: pitJson.reconstitutions, universeMode: 'point_in_time', startDate: null, capitalInr: g.cap, topK: g.k, minAdv20Inr: 25e7, useMarket200DmaCashGate: true });
+  const off = runUniverseModeBacktest({ candlesMap: candles5y, currentSymbols, reconstitutions: pitJson.reconstitutions, universeMode: 'point_in_time', startDate: null, capitalInr: g.cap, topK: g.k, minAdv20Inr: 25e7, useMarket200DmaCashGate: false });
+  console.log(g.label, '| ON:', { cagr: on.post_tax_cagr_pct, alpha: on.alpha_post_tax_pct, dd: on.max_dd_pct, pf: on.pf, calmar: on.calmar, trades: on.trades }, '| OFF:', { cagr: off.post_tax_cagr_pct, alpha: off.alpha_post_tax_pct, dd: off.max_dd_pct, pf: off.pf, calmar: off.calmar, trades: off.trades });
 }

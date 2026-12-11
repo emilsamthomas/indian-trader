@@ -162,6 +162,7 @@ export function runUniverseModeBacktest({
   let cashDays = 0;
   let pending = null;
   const closedTrades = [];
+  const equityCurve = [];
   let nonCurrentPicks = 0;
 
   for (let dIdx = activeStartIdx; dIdx < n; dIdx += 1) {
@@ -204,6 +205,7 @@ export function runUniverseModeBacktest({
       portVal += pos.qty * (idx !== undefined ? seriesBySym[sym][idx].bar.close : pos.entry_price);
     }
     if (holdings.size === 0) cashDays += 1;
+    equityCurve.push({ date: today, equity: +portVal.toFixed(2), in_cash: holdings.size === 0 });
     if (portVal > peakEq) peakEq = portVal;
     const dd = peakEq > 0 ? ((peakEq - portVal) / peakEq) * 100 : 0;
     if (dd > maxDdPct) maxDdPct = dd;
@@ -279,6 +281,7 @@ export function runUniverseModeBacktest({
   const grossWin = closedTrades.filter((t) => t.net_pnl_inr > 0).reduce((a, t) => a + t.net_pnl_inr, 0);
   const grossLoss = closedTrades.filter((t) => t.net_pnl_inr <= 0).reduce((a, t) => a + Math.abs(t.net_pnl_inr), 0);
   const pf = grossLoss > 0 ? grossWin / grossLoss : (grossWin > 0 ? 99 : 0);
+  const calmar = maxDdPct > 0 ? +(postTaxCagr / maxDdPct).toFixed(2) : 0;
 
   return {
     universe_mode: universeMode,
@@ -291,8 +294,11 @@ export function runUniverseModeBacktest({
     post_tax_cagr_pct: +postTaxCagr.toFixed(2),
     max_dd_pct: +maxDdPct.toFixed(2),
     pf: +pf.toFixed(2),
+    calmar,
     ew_cagr_pct: +ewCagr.toFixed(2),
     ew_dd_pct: +ewDd.toFixed(2),
     alpha_post_tax_pct: +(postTaxCagr - ewCagr).toFixed(2),
+    closed_trades: closedTrades,
+    equity_curve: equityCurve,
   };
 }

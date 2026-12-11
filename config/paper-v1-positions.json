@@ -1,0 +1,66 @@
+{
+  "tag": "paper-v1-k4-3l",
+  "frozen_engine_sha256": "acaf5030c382ed6ebf605cb97de88861c04afe3ca88144b4d69f4d37fce4860d",
+  "capital_inr": 300000,
+  "entry_date": "2026-12-11",
+  "rebalance_trading_days": 21,
+  "next_rebalance_target_date": "2027-01-12",
+  "arms": {
+    "gate_on": {
+      "label": "Gate ON (200-DMA Cash Gate)",
+      "seq": 2,
+      "cash_reserve_inr": 2436.1,
+      "entry_charges_2x_inr": 1445.36,
+      "positions": [
+        {
+          "symbol": "CUPID",
+          "qty": 160,
+          "entry_open_inr": 467.5
+        },
+        {
+          "symbol": "STLTECH",
+          "qty": 127,
+          "entry_open_inr": 590
+        },
+        {
+          "symbol": "RUBICON",
+          "qty": 37,
+          "entry_open_inr": 1979.7
+        },
+        {
+          "symbol": "SANSERA",
+          "qty": 14,
+          "entry_open_inr": 5327.5
+        }
+      ]
+    },
+    "gate_off": {
+      "label": "Gate OFF (Unconditional K=4)",
+      "seq": 2,
+      "cash_reserve_inr": 2436.1,
+      "entry_charges_2x_inr": 1445.36,
+      "positions": [
+        {
+          "symbol": "CUPID",
+          "qty": 160,
+          "entry_open_inr": 467.5
+        },
+        {
+          "symbol": "STLTECH",
+          "qty": 127,
+          "entry_open_inr": 590
+        },
+        {
+          "symbol": "RUBICON",
+          "qty": 37,
+          "entry_open_inr": 1979.7
+        },
+        {
+          "symbol": "SANSERA",
+          "qty": 14,
+          "entry_open_inr": 5327.5
+        }
+      ]
+    }
+  }
+}

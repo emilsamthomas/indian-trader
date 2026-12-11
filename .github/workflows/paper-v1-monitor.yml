@@ -1,0 +1,22 @@
+name: Paper-v1 Daily EOD Monitor
+
+on:
+  schedule:
+    # 4:00 PM IST (10:30 UTC), Monday to Friday after NSE close
+    - cron: '30 10 * * 1-5'
+  workflow_dispatch:
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Run Paper-v1 Concurrent MTM Monitor
+        run: node scripts/paper-v1-cloud-monitor.mjs

@@ -37,6 +37,7 @@ import {
   loadOfflineBundle,
 } from './server/providers.mjs';
 import { buildPremarketBriefing, validateTradeSetup } from './server/quantValidator.mjs';
+import { getPaperComparisonSummary } from './server/paperLedger.mjs';
 import { sizeAndValidateSignal } from './server/riskController.mjs';
 import { ALL_STRATEGIES, runWalkforwardBacktest } from './server/strategyEngine.mjs';
 import {

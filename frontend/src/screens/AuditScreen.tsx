@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { Search } from 'lucide-react';
 import type { AuditLogEntry } from '../api/types';
+import { PaperComparisonPanel } from '../components/PaperComparisonPanel';
 
 interface AuditScreenProps {
   logs: AuditLogEntry[];
@@ -46,6 +47,8 @@ export function AuditScreen({ logs }: AuditScreenProps) {
 
   return (
     <div className="flex flex-col gap-3">
+      <PaperComparisonPanel />
+
       {/* Header & Controls */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 bg-[#0c111c] border border-[#1c2536] rounded-md">
         <div>

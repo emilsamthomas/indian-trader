@@ -972,6 +972,14 @@ app.post('/api/cnc/backtest', (req, res) => {
   }
 });
 
+app.get('/api/paper/comparison', (_req, res) => {
+  try {
+    return res.json(getPaperComparisonSummary());
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
 app.get('/api/cnc/signals', (req, res) => {
   try {
     const capitalInr = Math.max(5000, Number(req.query.capital_inr ?? 30000));

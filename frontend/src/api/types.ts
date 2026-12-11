@@ -711,3 +711,67 @@ export interface CncSignalsResponse {
   swing_signals: CncSwingSignal[];
   error?: string;
 }
+
+export interface PaperLedgerPosition {
+  symbol: string;
+  status: 'PENDING_NEXT_OPEN' | 'FILLED_NEXT_OPEN';
+  price_inr: number;
+  qty: number;
+  notional_inr: number;
+  open_gap_pct: number | null;
+  slot_drift_pct: number | null;
+  modeled_2x_charges_inr: number | null;
+}
+
+export interface PaperLedgerEventPreview {
+  seq: number;
+  recorded_at: string;
+  event_type: string;
+  as_of_date: string | null;
+  symbols: string[];
+}
+
+export interface PaperLedgerArmSummary {
+  arm: 'gate_on' | 'gate_off';
+  label: string;
+  market_200dma_cash_gate: boolean;
+  ledger_exists: boolean;
+  integrity_ok: boolean;
+  integrity_error: string | null;
+  event_count: number;
+  last_seq: number;
+  last_recorded_at: string | null;
+  last_event_type: string | null;
+  as_of_date: string | null;
+  capital_inr: number;
+  deployed_inr: number;
+  cash_reserve_inr: number;
+  cash_pct: number;
+  effective_independent_bets: number;
+  avg_pairwise_corr: number | null;
+  eligible_count: number;
+  positions: PaperLedgerPosition[];
+  recent_events: PaperLedgerEventPreview[];
+}
+
+export interface PaperComparisonResponse {
+  ok: boolean;
+  tag: string;
+  frozen_engine_ok: boolean;
+  engine_sha256: string;
+  notional_inr: number;
+  top_k: number;
+  min_adv20_cr: number;
+  market_gate: {
+    as_of_date: string | null;
+    universe_count: number;
+    on: boolean;
+    ew_500_level: number;
+    ew_500_sma200: number;
+    distance_pct: number;
+  } | null;
+  shared_signal_dates: number;
+  divergent_signals: number;
+  gate_on: PaperLedgerArmSummary;
+  gate_off: PaperLedgerArmSummary;
+}

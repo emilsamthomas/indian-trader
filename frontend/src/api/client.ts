@@ -9,6 +9,7 @@ import type {
   CncBacktestPayload,
   CncBacktestResponse,
   CncSignalsResponse,
+  PaperComparisonResponse,
   DaemonState,
   ExecutionMode,
   HealthResponse,
@@ -402,5 +403,10 @@ export const quantApi = {
       top_k: String(topK),
     });
     return requestJson<CncSignalsResponse>(`/api/cnc/signals?${qs.toString()}`);
+  },
+
+  /** GET /api/paper/comparison - Concurrent Gate ON vs. Gate OFF paper ledgers */
+  async getPaperComparison(): Promise<PaperComparisonResponse> {
+    return requestJson<PaperComparisonResponse>('/api/paper/comparison');
   },
 };

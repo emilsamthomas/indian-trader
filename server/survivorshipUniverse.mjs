@@ -97,6 +97,8 @@ export function runUniverseModeBacktest({
   maxPriceInr = 50000,
   useMarket200DmaCashGate = true,
   costMultiplier = 2.0,
+  missingMemberPolicy = 'equal_weight_proxy', // 'equal_weight_proxy' | 'drop'
+  unrecoverableAnnualDragPct = 0,
 } = {}) {
   const currentSet = new Set(currentSymbols);
   const membershipAsOf =
@@ -129,24 +131,51 @@ export function runUniverseModeBacktest({
     if (found > activeStartIdx) activeStartIdx = found;
   }
 
-  // Build EW benchmark using ONLY members as-of each day in the selected universeMode
-  const mktLevel = Array(n).fill(100);
-  const mktSma200 = Array(n).fill(null);
+  // Build EW benchmark using ONLY members as-of each day in the selected universeMode.
+  // Documented equal-weight fallback: unrecoverable members lacking OHLCV bars are priced
+  // at the same-day PIT equal-weight return plus optional annualized distress drag
+  // (preserving 1/N weighting rather than silently dropping absent constituents).
+  const mktLevel = Array.from({ length: n }, () => 100);
+  const mktSma200 = Array.from({ length: n }, () => null);
+  const dailyDrag =
+    unrecoverableAnnualDragPct !== 0
+      ? Math.pow(Math.max(0.01, 1 + unrecoverableAnnualDragPct / 100), 1 / 252) - 1
+      : 0;
+  const missingSymbolsSeen = new Set();
+  let missingMemberDays = 0;
+  let missingWeightPctSum = 0;
+
   for (let dIdx = 1; dIdx < n; dIdx += 1) {
     const today = dates[dIdx];
     const allowed = membershipAsOf(today);
     let sumR = 0;
     let cnt = 0;
+    let missingCnt = 0;
     for (const sym of allowed) {
       const s = seriesBySym[sym];
-      if (!s) continue;
+      if (!s) {
+        missingCnt += 1;
+        if (dIdx >= activeStartIdx) missingSymbolsSeen.add(sym);
+        continue;
+      }
       const idx = dateIndexBySym[sym]?.get(today);
       if (idx !== undefined && idx >= 1 && s[idx - 1].bar.close > 0) {
         sumR += (s[idx].bar.close - s[idx - 1].bar.close) / s[idx - 1].bar.close;
         cnt += 1;
       }
     }
-    mktLevel[dIdx] = mktLevel[dIdx - 1] * (1 + (cnt > 0 ? sumR / cnt : 0));
+    if (dIdx >= activeStartIdx) {
+      missingMemberDays += missingCnt;
+      const denom = cnt + missingCnt;
+      missingWeightPctSum += denom > 0 ? (missingCnt / denom) * 100 : 0;
+    }
+    const meanObservedR = cnt > 0 ? sumR / cnt : 0;
+    let dayR = meanObservedR;
+    if (missingMemberPolicy === 'equal_weight_proxy' && missingCnt > 0 && cnt + missingCnt > 0) {
+      const proxyR = meanObservedR + dailyDrag;
+      dayR = (sumR + missingCnt * proxyR) / (cnt + missingCnt);
+    }
+    mktLevel[dIdx] = mktLevel[dIdx - 1] * (1 + dayR);
   }
   let rSum = 0;
   for (let dIdx = 0; dIdx < n; dIdx += 1) {
@@ -298,6 +327,13 @@ export function runUniverseModeBacktest({
     ew_cagr_pct: +ewCagr.toFixed(2),
     ew_dd_pct: +ewDd.toFixed(2),
     alpha_post_tax_pct: +(postTaxCagr - ewCagr).toFixed(2),
+    unrecoverable_fallback: {
+      policy: missingMemberPolicy,
+      annual_drag_pct: unrecoverableAnnualDragPct,
+      missing_symbols_count: missingSymbolsSeen.size,
+      avg_missing_members_per_day: +(missingMemberDays / Math.max(1, activeSessions)).toFixed(2),
+      avg_missing_weight_pct: +(missingWeightPctSum / Math.max(1, activeSessions)).toFixed(2),
+    },
     closed_trades: closedTrades,
     equity_curve: equityCurve,
   };
